@@ -128,8 +128,30 @@ try {
         }
 
         if ($sonuc['fatura_sayisi'] === 0) {
-            $ozet['degismeyen']++;
-            logMessage("{$etiket} → Ödenmemiş fatura yok, güncelleme yapılmadı.");
+            // Fatura ödenmiş: son ödeme tarihi sonraki döneme taşınır
+            $yeniTarih = $client->odenmisTarihiIlerlet($ab['abonelik_son_odeme_tarihi']);
+            if ($yeniTarih === null) {
+                $ozet['degismeyen']++;
+                logMessage("{$etiket} → Ödenmemiş fatura yok, tarih zaten ileride; güncelleme yapılmadı.");
+                continue;
+            }
+
+            $detay = "{$etiket} → Fatura ödenmiş, son ödeme {$yeniTarih} tarihine taşındı";
+            if ($isTestMode) {
+                $ozet['guncellenen']++;
+                logMessage($detay . ' — TEST modu, kaydedilmedi');
+                continue;
+            }
+
+            $db->execute("
+                UPDATE Abonelikler
+                SET abonelik_son_odeme_tarihi  = ?,
+                    abonelik_guncelleme_tarihi = GETDATE()
+                WHERE abonelik_id = ?
+            ", [$yeniTarih, $abonelikId]);
+
+            $ozet['guncellenen']++;
+            logMessage($detay);
             continue;
         }
 

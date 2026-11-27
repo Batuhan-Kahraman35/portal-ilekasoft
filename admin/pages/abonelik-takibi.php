@@ -373,7 +373,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $id = (int) ($_POST['id'] ?? 0);
 
                 $kayit = $db->fetchOne("
-                    SELECT a.abonelik_id, a.abonelik_bilgi,
+                    SELECT a.abonelik_id, a.abonelik_bilgi, a.abonelik_son_odeme_tarihi,
                            c.cari_adi, c.cari_entegrasyon_kod,
                            k.EntegrasyonKanallari_id, e.Entegrasyonlar_Ad
                     FROM Abonelikler a
@@ -417,7 +417,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     }
 
                     if ($sonuc['fatura_sayisi'] === 0) {
-                        echo json_encode(['success' => true, 'message' => 'Ödenmemiş fatura bulunamadı, kayıt değiştirilmedi.']);
+                        // Fatura ödenmiş: son ödeme tarihi sonraki döneme taşınır
+                        $yeniTarih = $client->odenmisTarihiIlerlet($kayit['abonelik_son_odeme_tarihi']);
+                        if ($yeniTarih === null) {
+                            echo json_encode(['success' => true, 'message' => 'Ödenmemiş fatura bulunamadı, kayıt değiştirilmedi.']);
+                            break;
+                        }
+
+                        $db->execute("
+                            UPDATE Abonelikler
+                            SET abonelik_son_odeme_tarihi = ?,
+                                abonelik_guncelleme_tarihi = GETDATE(),
+                                abonelik_guncelleyen_kullanici_id = ?
+                            WHERE abonelik_id = ?
+                        ", [$yeniTarih, $kullaniciId, $id]);
+
+                        echo json_encode([
+                            'success' => true,
+                            'message' => 'Fatura ödenmiş, son ödeme ' . date('d.m.Y', strtotime($yeniTarih)) . ' tarihine taşındı.'
+                        ]);
                         break;
                     }
 
@@ -474,7 +492,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $kanalId = $client->kanalId();
 
                 $sql = "
-                    SELECT a.abonelik_id, a.abonelik_bilgi, c.cari_adi, c.cari_entegrasyon_kod
+                    SELECT a.abonelik_id, a.abonelik_bilgi, a.abonelik_son_odeme_tarihi, c.cari_adi, c.cari_entegrasyon_kod
                     FROM Abonelikler a
                     INNER JOIN Cari c ON a.abonelik_cari_id = c.cari_id
                     WHERE c.cari_entegrasyon_kanali_id = ?
@@ -522,6 +540,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     }
 
                     if ($sonuc['fatura_sayisi'] === 0) {
+                        // Fatura ödenmiş: son ödeme tarihi sonraki döneme taşınır
+                        $yeniTarih = $client->odenmisTarihiIlerlet($hedef['abonelik_son_odeme_tarihi']);
+                        if ($yeniTarih !== null) {
+                            $db->execute("
+                                UPDATE Abonelikler
+                                SET abonelik_son_odeme_tarihi = ?,
+                                    abonelik_guncelleme_tarihi = GETDATE(),
+                                    abonelik_guncelleyen_kullanici_id = ?
+                                WHERE abonelik_id = ?
+                            ", [$yeniTarih, $kullaniciId, $abonelikId]);
+                            $guncellenen++;
+                        }
                         continue;
                     }
 

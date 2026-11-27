@@ -92,6 +92,47 @@ class FaturamClient
     }
 
     /**
+     * Ödenmemiş fatura yoksa (fatura ödenmiş) son ödeme tarihini sonraki döneme taşır.
+     * Tarih "bugün + eşik gün"ü geçene kadar ay ay ileri alınır; zaten ilerideyse dokunulmaz.
+     * Böylece günlük cron tarihi her gün ileri itmez. Eşik: ayar JSON'unda OdenmisIlerletmeEsikGun.
+     *
+     * @param DateTimeInterface|string|null $eskiTarih Kayıtlı son ödeme tarihi
+     * @return string|null Yeni tarih (Y-m-d) veya değişiklik gerekmiyorsa null
+     */
+    public function odenmisTarihiIlerlet($eskiTarih): ?string
+    {
+        if ($eskiTarih === null || $eskiTarih === '') {
+            return null;
+        }
+
+        try {
+            $tarih = $eskiTarih instanceof DateTimeInterface
+                ? DateTimeImmutable::createFromInterface($eskiTarih)
+                : new DateTimeImmutable((string) $eskiTarih);
+        } catch (Exception $e) {
+            return null;
+        }
+
+        $tarih = $tarih->setTime(0, 0);
+        $esik  = (new DateTimeImmutable('today'))->modify('+' . (int) ($this->ayar['OdenmisIlerletmeEsikGun'] ?? 20) . ' days');
+
+        if ($tarih > $esik) {
+            return null;
+        }
+
+        $gun = (int) $tarih->format('d');
+        $ay  = 0;
+        do {
+            $ay++;
+            // Ay sonu taşmasını önle (31.01 → 28.02, sonraki ay yine 31'e döner)
+            $ilk  = $tarih->modify('first day of +' . $ay . ' month');
+            $yeni = $ilk->setDate((int) $ilk->format('Y'), (int) $ilk->format('m'), min($gun, (int) $ilk->format('t')));
+        } while ($yeni <= $esik);
+
+        return $yeni->format('Y-m-d');
+    }
+
+    /**
      * Tek abonelik sorgusu. Sonuç normalize edilip döner.
      *
      * @param string   $kurumId    Cari.cari_entegrasyon_kod
@@ -144,6 +185,13 @@ class FaturamClient
         $sonuc['mesaj']      = (string) ($fsc['Mesaj_TR'] ?? '');
         $sonuc['abone_adi']  = (string) ($fsc['AboneAdi'] ?? '');
 
+        // 0105 = "Abone numarasına ait borç kaydı bulunmamaktadır" → hata değil, fatura ödenmiş
+        if ($sonuc['cevap_kodu'] === '0105') {
+            $sonuc['basarili'] = true;
+            $this->logYaz($abonelikId, $istek, $yanit, true, null, $kullaniciId);
+            return $sonuc;
+        }
+
         if ($sonuc['cevap_kodu'] !== '0000') {
             if ($sonuc['mesaj'] === '') {
                 $sonuc['mesaj'] = $sonuc['cevap_kodu'] === ''
@@ -154,7 +202,12 @@ class FaturamClient
             return $sonuc;
         }
 
-        $faturalar = $fsc['FaturaListesi'] ?? [];
+        // Tutarı boş/0 olan kalemler gerçek fatura değil (Türk Telekom borç yokken
+        // bugünün tarihli, FaturaTutari boş kayıt dönüyor)
+        $faturalar = array_values(array_filter(
+            (array) ($fsc['FaturaListesi'] ?? []),
+            static fn($f) => (float) str_replace(',', '.', (string) ($f['FaturaTutari'] ?? 0)) > 0
+        ));
         $sonuc['fatura_sayisi'] = count($faturalar);
 
         if ($faturalar) {
