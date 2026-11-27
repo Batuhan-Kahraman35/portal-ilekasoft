@@ -104,6 +104,8 @@ class N11Api extends PazaryeriApi
         $adresler = [
             'siparis' => $this->getConfig('SoapSiparis', 'https://api.n11.com/ws/orderService/'),
             'fatura'  => $this->getConfig('SoapFatura',  'https://api.n11.com/ws/sellerInvoiceService/'),
+            // Hakediş: REST'te karşılığı yok; resmi portalda belgelenmemiş ama WSDL yayında ve çalışıyor
+            'hakedis' => $this->getConfig('SoapHakedis', 'https://api.n11.com/ws/settlementService/'),
         ];
         return $adresler[$servis] ?? $adresler['siparis'];
     }
@@ -266,6 +268,170 @@ class N11Api extends PazaryeriApi
         } while ($sayfa < (int)($sonuc['toplamSayfa'] ?? 0) && $sayfa < 50);
 
         return ['basarili' => true, 'hata' => '', 'adet' => $toplam];
+    }
+
+    // =================================================================
+    // Ödeme (SOAP SettlementService)
+    // =================================================================
+
+    /** Hakediş dönemleri (GetSettlementList); tarih biçimi yyyy-mm-dd */
+    private function hakedisDonemleri($bas, $bit)
+    {
+        $donemler = [];
+        $sayfa = 0;
+        do {
+            $sonuc = $this->soapCagir('hakedis', 'GetSettlementList',
+                '<startDate>' . date('Y-m-d', $bas) . '</startDate><endDate>' . date('Y-m-d', $bit) . '</endDate>'
+                . '<pagingData><currentPage>' . $sayfa . '</currentPage><pageSize>100</pageSize></pagingData>');
+            if (!$sonuc['basarili']) {
+                return ['basarili' => false, 'hata' => $sonuc['hata'], 'tarihler' => []];
+            }
+            foreach ($sonuc['xml']->xpath('//settlementList') ?: [] as $d) {
+                $t = trim((string)($d->settlementDate ?? ''));
+                if ($t !== '') {
+                    $donemler[$t] = true;
+                }
+            }
+            $sayfaSayisi = 0;
+            foreach ($sonuc['xml']->xpath('//settlementListData/metadata') ?: [] as $m) {
+                $sayfaSayisi = (int)($m->pageCount ?? 0);
+            }
+            $sayfa++;
+        } while ($sayfa < $sayfaSayisi && $sayfa < 50);
+
+        return ['basarili' => true, 'hata' => '', 'tarihler' => array_keys($donemler)];
+    }
+
+    /**
+     * Ödeme durumunu sipariş bazında yazar (yetenek: odeme).
+     * GetSettlementList ile hakediş dönemleri, her dönem için GetSettlementDetail ile kalem dökümü alınır:
+     *   orderItemSettlement: orderNumber, orderItemId (= kalem DisId), settlementAmount (net), remittanceDate (havale)
+     * n11 bir kalemi yalnız hakediş dönemine girince listeler; vade önceden bilinmez.
+     *   Ödendi    = siparişin tüm kalemleri dökümde ve havale tarihleri geçmiş
+     *   Bekliyor  = kalemlerin bir kısmı dökümde yok veya havale tarihi ileride (tarih: en geç havale tarihi)
+     *   Teslim edilmiş ama hiç dökümde olmayan sipariş de bekliyor (tarih boş) yazılır.
+     * Kapsam: son 'OdemeSenkronGun' (varsayılan 120) gündeki, iptal / iade olmayan, ödendi işaretlenmemiş siparişler.
+     */
+    public function odemeleriSenkronla($gunSayisi = 0)
+    {
+        $gun = max((int)$gunSayisi, (int)$this->ayar('OdemeSenkronGun', 120));
+
+        $satirlar = $this->db->fetchAll("
+            SELECT s.PazaryeriSiparisleri_SiparisNo AS no, s.PazaryeriSiparisleri_DurumKod AS durum,
+                   s.PazaryeriSiparisleri_SiparisTarihi AS tarih, c.PazaryeriSiparisKalemleri_DisId AS kalem
+            FROM dbo.PazaryeriSiparisleri s
+            LEFT JOIN dbo.PazaryeriSiparisKalemleri c
+                   ON c.PazaryeriSiparisKalemleri_PazaryeriSiparisleri_id = s.PazaryeriSiparisleri_id
+                  AND c.PazaryeriSiparisKalemleri_Durum = 1
+            WHERE s.PazaryeriSiparisleri_EntegrasyonKanallari_id = ?
+              AND s.PazaryeriSiparisleri_Durum = 1
+              AND ISNULL(s.PazaryeriSiparisleri_DurumKod, '') NOT IN ('iptal', 'iade')
+              AND ISNULL(s.PazaryeriSiparisleri_OdemeDurumu, '') <> 'odendi'
+              AND ISNULL(s.PazaryeriSiparisleri_SiparisNo, '') <> ''
+              AND s.PazaryeriSiparisleri_SiparisTarihi >= DATEADD(DAY, -?, GETDATE())
+        ", [$this->kanalId, $gun]) ?: [];
+        if (!$satirlar) {
+            return ['basarili' => true, 'hata' => '', 'adet' => 0, 'kayit' => 0];
+        }
+
+        // Sipariş no → {durum, kalemler[]}; en eski sipariş tarihi dönem aralığının başı
+        $siparisler = [];
+        $enEski = null;
+        foreach ($satirlar as $r) {
+            $no = (string)$r['no'];
+            $siparisler[$no] ??= ['durum' => (string)$r['durum'], 'kalemler' => []];
+            if ((string)$r['kalem'] !== '') {
+                $siparisler[$no]['kalemler'][(string)$r['kalem']] = true;
+            }
+            $t = $r['tarih'] instanceof DateTimeInterface ? $r['tarih']->getTimestamp() : strtotime((string)$r['tarih']);
+            if ($t && ($enEski === null || $t < $enEski)) {
+                $enEski = $t;
+            }
+        }
+
+        // Hakediş dönemleri: en eski siparişten bugüne (+15 gün: ileri tarihli dönemler), 30 günlük dilimler
+        $tarihler = [];
+        foreach ($this->tarihDilimle($enEski - 86400, time() + 15 * 86400, 30) as $dilim) {
+            $d = $this->hakedisDonemleri($dilim['bas'], $dilim['bit']);
+            if (!$d['basarili']) {
+                return ['basarili' => false, 'hata' => $d['hata'], 'adet' => 0];
+            }
+            foreach ($d['tarihler'] as $t) {
+                $tarihler[$t] = true;
+            }
+        }
+
+        // Dönem dökümleri → kalem bazında net ve havale tarihi (yalnız aday siparişler)
+        $kalemOdeme = [];   // siparişNo → [kalemId => ['net' => , 'havale' => ]]
+        foreach (array_keys($tarihler) as $tarih) {
+            $sayfa = 0;
+            do {
+                $sonuc = $this->soapCagir('hakedis', 'GetSettlementDetail',
+                    '<date>' . htmlspecialchars($tarih, ENT_XML1) . '</date>'
+                    . '<pagingData><currentPage>' . $sayfa . '</currentPage><pageSize>100</pageSize></pagingData>');
+                if (!$sonuc['basarili']) {
+                    return ['basarili' => false, 'hata' => $sonuc['hata'], 'adet' => 0];
+                }
+                foreach ($sonuc['xml']->xpath('//orderItemSettlement') ?: [] as $k) {
+                    $no = trim((string)($k->orderNumber ?? ''));
+                    if (!isset($siparisler[$no])) {
+                        continue;
+                    }
+                    $kalemId = trim((string)($k->orderItemId ?? '')) ?: ('?' . count($kalemOdeme[$no] ?? []));
+                    $kalemOdeme[$no][$kalemId] = [
+                        'net'    => (float)($k->settlementAmount ?? 0),
+                        'havale' => trim((string)($k->remittanceDate ?? '')) ?: trim((string)($k->settlementDate ?? '')),
+                    ];
+                }
+                $sayfaSayisi = 0;
+                foreach ($sonuc['xml']->xpath('//orderItemSettlementDataList/metadata') ?: [] as $m) {
+                    $sayfaSayisi = (int)($m->pageCount ?? 0);
+                }
+                $sayfa++;
+            } while ($sayfa < $sayfaSayisi && $sayfa < 100);
+        }
+
+        $adet  = 0;
+        $bugun = date('Y-m-d');
+        $simdi = date('Y-m-d H:i:s');
+        foreach ($siparisler as $no => $s) {
+            $odemeler = $kalemOdeme[$no] ?? [];
+            // Dökümde yok: yalnız teslim edilmiş sipariş "bekliyor" yazılır, diğerleri boş kalır
+            if (!$odemeler && $s['durum'] !== 'teslim') {
+                continue;
+            }
+            $net    = 0.0;
+            $havale = null;
+            $hepsiGecti = true;
+            foreach ($odemeler as $o) {
+                $net += $o['net'];
+                if ($o['havale'] === '' || $o['havale'] > $bugun) {
+                    $hepsiGecti = false;
+                }
+                if ($o['havale'] !== '' && (!$havale || $o['havale'] > $havale)) {
+                    $havale = $o['havale'];
+                }
+            }
+            // Tüm kalemler dökümde mi (kalem listesi yoksa dökümdeki kalemler esas alınır)
+            $eksikKalem = $s['kalemler'] && array_diff_key($s['kalemler'], $odemeler);
+            $odendi = $odemeler && $hepsiGecti && !$eksikKalem;
+
+            if ($this->db->update('PazaryeriSiparisleri', [
+                'PazaryeriSiparisleri_OdemeDurumu'          => $odendi ? 'odendi' : 'bekliyor',
+                'PazaryeriSiparisleri_OdemeTarihi'          => $havale ? $havale . ' 00:00:00' : null,
+                'PazaryeriSiparisleri_OdenenTutar'          => $odemeler ? round($net, 2) : null,
+                'PazaryeriSiparisleri_OdemeReferans'        => null,   // serviste ödeme referansı yok
+                'PazaryeriSiparisleri_OdemeGuncellemeTarihi' => $simdi,
+            ], [
+                'PazaryeriSiparisleri_EntegrasyonKanallari_id' => $this->kanalId,
+                'PazaryeriSiparisleri_SiparisNo'               => (string)$no,
+            ])) {
+                $adet++;
+            }
+        }
+
+        return ['basarili' => true, 'hata' => '', 'adet' => $adet, 'kayit' => count($siparisler),
+                'donem' => count($tarihler)];
     }
 
     /** n11 siparişi → nötr sipariş */

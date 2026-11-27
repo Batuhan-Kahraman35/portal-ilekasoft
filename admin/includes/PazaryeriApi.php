@@ -964,6 +964,8 @@ abstract class PazaryeriApi
     public function siparisleriSenkronla($gunSayisi = 14)                 { return $this->desteklenmiyor('sipariş senkronu'); }
     /** Sipariş servisinde olmayan komisyonları finans servisinden kalemlere yazar (yetenek: komisyon) */
     public function komisyonlariSenkronla($gunSayisi = 30)                { return $this->desteklenmiyor('komisyon senkronu'); }
+    /** Ödeme durumu / tarihi / net hakedişi pazaryerinin finans servisinden siparişlere yazar (yetenek: odeme) */
+    public function odemeleriSenkronla($gunSayisi = 0)                    { return $this->desteklenmiyor('ödeme senkronu'); }
     public function iadeleriSenkronla($gunSayisi = 30)                    { return $this->desteklenmiyor('iade senkronu'); }
     public function paketDurumGuncelle($paketId, $durum, array $kalemler = [], array $ek = []) { return $this->desteklenmiyor('paket durumu'); }
     public function faturaLinkGonder($paketId, array $fatura)             { return $this->desteklenmiyor('fatura bildirimi'); }

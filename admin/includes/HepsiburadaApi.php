@@ -36,7 +36,7 @@ class HepsiburadaApi extends PazaryeriApi
 
     /**
      * Hizmete göre sunucu adresi.
-     * @param string $hizmet katalog | listing | siparis
+     * @param string $hizmet katalog | listing | siparis | finans
      */
     protected function baseUrl($hizmet = 'varsayilan')
     {
@@ -44,6 +44,8 @@ class HepsiburadaApi extends PazaryeriApi
             'katalog' => $this->getConfig('BaseURL_Katalog', 'https://mpop.hepsiburada.com'),
             'listing' => $this->getConfig('BaseURL_Listing', 'https://listing-external.hepsiburada.com'),
             'siparis' => $this->getConfig('BaseURL_Siparis', 'https://oms-external.hepsiburada.com'),
+            // Muhasebe (Kayıt Bazlı Muhasebe Servisi): ödeme durumu / vade / net tutar
+            'finans'  => $this->getConfig('BaseURL_Finans',  'https://mpfinance-external.hepsiburada.com'),
         ];
 
         $adres = $adresler[$hizmet] ?? $adresler['katalog'];
@@ -542,6 +544,110 @@ class HepsiburadaApi extends PazaryeriApi
             'toplam'      => (int)($sonuc['veri']['totalCount'] ?? count($liste)),
             'toplamSayfa' => count($liste) < (int)$boyut ? ($sayfa + 1) : ($sayfa + 2)
         ];
+    }
+
+    // =================================================================
+    // Ödeme (Kayıt Bazlı Muhasebe Servisi: mpfinance-external)
+    // =================================================================
+
+    /**
+     * Ödeme durumunu paket bazında siparişlere yazar (yetenek: odeme).
+     * GET /transactions/merchantid/{id}: her kayıt sipariş kalemi × işlem türüdür
+     * (Payment, Commission, Stoppage, ProcessingFeeExpense, CampaignDiscount, Return ...).
+     *   status  : Paid | WillBePaid
+     *   amount  : KDV dahil, işaretli (giderler eksi) → toplamı satıcıya geçen net
+     *   dueDate : vade, paymentDate : ödeme tarihi
+     * Sınırlar: Limit ≤ 100, sipariş tarihi aralığı ≤ 1 ay (sipariş tarihine göre süzme önerilir).
+     * Kapsam: son 'OdemeSenkronGun' (varsayılan 120) gündeki, iptal / iade olmayan, ödendi işaretlenmemiş
+     * siparişlerin en eskisinin tarihinden bugüne. Dilimler çakışabileceği için kayıtlar id ile tekilleştirilir.
+     *   Ödendi = paketin tüm kayıtları Paid · Tarih = ödendiyse en geç ödeme, bekliyorsa en geç vade tarihi
+     */
+    public function odemeleriSenkronla($gunSayisi = 0)
+    {
+        $gun = max((int)$gunSayisi, (int)$this->ayar('OdemeSenkronGun', 120));
+
+        $enEski = $this->db->fetchOne("
+            SELECT MIN(PazaryeriSiparisleri_SiparisTarihi) AS tarih
+            FROM dbo.PazaryeriSiparisleri
+            WHERE PazaryeriSiparisleri_EntegrasyonKanallari_id = ?
+              AND PazaryeriSiparisleri_Durum = 1
+              AND ISNULL(PazaryeriSiparisleri_DurumKod, '') NOT IN ('iptal', 'iade')
+              AND ISNULL(PazaryeriSiparisleri_OdemeDurumu, '') <> 'odendi'
+              AND PazaryeriSiparisleri_SiparisTarihi >= DATEADD(DAY, -?, GETDATE())
+        ", [$this->kanalId, $gun]);
+        $t = $enEski['tarih'] ?? null;
+        if (!$t) {
+            return ['basarili' => true, 'hata' => '', 'adet' => 0, 'kayit' => 0];
+        }
+        $baslangic = ($t instanceof DateTimeInterface ? $t->getTimestamp() : strtotime((string)$t)) - 86400;
+        $bitis     = time();
+
+        // id → kayıt (dilim sınırında tekrar gelen kayıt bir kez sayılır)
+        $kayitlar = [];
+        foreach ($this->tarihDilimle($baslangic, $bitis, 28) as $dilim) {
+            $offset = 0;
+            do {
+                $sonuc = $this->istek('GET', '/transactions/merchantid/' . $this->merchantId(), null, [
+                    'OrderDateStart' => date('Y-m-d', $dilim['bas']),
+                    'OrderDateEnd'   => date('Y-m-d', $dilim['bit']),
+                    'Offset'         => $offset,
+                    'Limit'          => 100,
+                ], 'Ödeme (Muhasebe)', 'finans');
+
+                if (!$sonuc['basarili']) {
+                    return ['basarili' => false, 'hata' => $sonuc['hata'], 'adet' => 0];
+                }
+                $sayfa = $sonuc['veri']['items'] ?? [];
+                foreach ($sayfa as $k) {
+                    $kayitlar[(string)($k['id'] ?? count($kayitlar))] = $k;
+                }
+                $offset += 100;
+            } while (count($sayfa) === 100 && $offset < (int)($sonuc['veri']['count'] ?? 0));
+        }
+
+        // Paket bazında topla
+        $paketler = [];
+        foreach ($kayitlar as $k) {
+            $paket = (string)($k['packageNumber'] ?? '');
+            if ($paket === '') {
+                continue;   // sipariş dışı kayıt (ör. dönemsel kesinti)
+            }
+            $paketler[$paket] ??= ['net' => 0.0, 'kayit' => 0, 'odenmis' => 0, 'odeme' => null, 'vade' => null];
+            $p = &$paketler[$paket];
+            $p['net']   += (float)($k['amount']['value'] ?? 0);
+            $p['kayit'] += 1;
+            $odeme = $this->isoTarih($k['paymentDate'] ?? null);
+            $vade  = $this->isoTarih($k['dueDate'] ?? null);
+            if (strcasecmp((string)($k['status'] ?? ''), 'Paid') === 0) {
+                $p['odenmis']++;
+                if ($odeme && (!$p['odeme'] || $odeme > $p['odeme'])) {
+                    $p['odeme'] = $odeme;
+                }
+            } elseif ($vade && (!$p['vade'] || $vade > $p['vade'])) {
+                $p['vade'] = $vade;
+            }
+            unset($p);
+        }
+
+        $adet  = 0;
+        $simdi = date('Y-m-d H:i:s');
+        foreach ($paketler as $paket => $p) {
+            $odendi = $p['odenmis'] === $p['kayit'];
+            if ($this->db->update('PazaryeriSiparisleri', [
+                'PazaryeriSiparisleri_OdemeDurumu'          => $odendi ? 'odendi' : 'bekliyor',
+                'PazaryeriSiparisleri_OdemeTarihi'          => $odendi ? $p['odeme'] : $p['vade'],
+                'PazaryeriSiparisleri_OdenenTutar'          => round($p['net'], 2),
+                'PazaryeriSiparisleri_OdemeReferans'        => null,   // serviste ödeme talimatı no yok
+                'PazaryeriSiparisleri_OdemeGuncellemeTarihi' => $simdi,
+            ], [
+                'PazaryeriSiparisleri_EntegrasyonKanallari_id' => $this->kanalId,
+                'PazaryeriSiparisleri_PaketNo'                 => (string)$paket,
+            ])) {
+                $adet++;
+            }
+        }
+
+        return ['basarili' => true, 'hata' => '', 'adet' => $adet, 'kayit' => count($paketler)];
     }
 
     public function iadeleriSenkronla($gunSayisi = 30)

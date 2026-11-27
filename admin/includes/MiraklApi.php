@@ -14,6 +14,7 @@
  * Kullanılan uçlar:
  *   A01  GET /account  → bağlantı testi (mağaza bilgisi)
  *   OR11 GET /orders   → siparişler; offset/max (max ≤ 100) sayfalama, total_count
+ *   TL01 GET /sellerpayment/transactions_logs → ödeme durumu (order_id ile; page_token sayfalama)
  *
  * Sipariş kimliği: order_id ("1100000000-A") paket bazlıdır, commercial_id
  * müşterinin gördüğü sipariş numarasıdır. Bir müşteri siparişi birden fazla
@@ -253,6 +254,123 @@ abstract class MiraklApi extends PazaryeriApi
             'kalemler'       => $kalemler,
             'ham'            => $s
         ];
+    }
+
+    // =================================================================
+    // Ödeme (TL01 GET /sellerpayment/transactions_logs)
+    // =================================================================
+
+    /**
+     * Ödeme durumunu sipariş (paket = order_id) bazında yazar (yetenek: odeme).
+     * TL01 kayıtları sipariş kalemi başına tür tür gelir (ORDER_AMOUNT, ORDER_SHIPPING_AMOUNT,
+     * COMMISSION_FEE, COMMISSION_VAT ...) ve her birinin payment_state'i vardır (PENDING / PAID).
+     * Ödeme dönemi kapanınca aynı kayıt PAID olur ve accounting_document_number / _creation_date alır.
+     *
+     * Hız sınırı sıkıdır (ardışık ~17-30 istekten sonra HTTP 429); sipariş başına sorgu yerine
+     * toplu çekilir: date_created filtresi çalışır (last_updated çalışmaz), kayıt güncellendiğinde
+     * oluşturma tarihi değişmez, bu yüzden aralık ödenmemiş en eski siparişin tarihinden başlatılır.
+     * Kapsam: son 'OdemeSenkronGun' (varsayılan 120) gündeki, iptal / iade olmayan, ödendi işaretlenmemiş siparişler.
+     *   Ödendi    = siparişin PAYMENT dışındaki tüm kayıtları PAID
+     *   Tarih     = ödendiyse en geç muhasebe belgesi tarihi (ödeme dönemi kapanışı); bekliyorsa boş (vade bilgisi yok)
+     *   Tutar     = kayıtların toplamı (satış + kargo − komisyon − komisyon KDV ...): satıcıya geçen net
+     * Sayfalar arasında 'OdemeIstekAraligiSaniye' (varsayılan 1) kadar beklenir.
+     */
+    public function odemeleriSenkronla($gunSayisi = 0)
+    {
+        $gun = max((int)$gunSayisi, (int)$this->ayar('OdemeSenkronGun', 120));
+
+        $adaylar = $this->db->fetchAll("
+            SELECT PazaryeriSiparisleri_PaketNo AS paket, PazaryeriSiparisleri_SiparisTarihi AS tarih
+            FROM dbo.PazaryeriSiparisleri
+            WHERE PazaryeriSiparisleri_EntegrasyonKanallari_id = ?
+              AND PazaryeriSiparisleri_Durum = 1
+              AND ISNULL(PazaryeriSiparisleri_DurumKod, '') NOT IN ('iptal', 'iade')
+              AND ISNULL(PazaryeriSiparisleri_OdemeDurumu, '') <> 'odendi'
+              AND ISNULL(PazaryeriSiparisleri_PaketNo, '') <> ''
+              AND PazaryeriSiparisleri_SiparisTarihi >= DATEADD(DAY, -?, GETDATE())
+        ", [$this->kanalId, $gun]) ?: [];
+        if (!$adaylar) {
+            return ['basarili' => true, 'hata' => '', 'adet' => 0, 'kayit' => 0];
+        }
+
+        $paketler = [];
+        $enEski   = null;
+        foreach ($adaylar as $a) {
+            $paketler[(string)$a['paket']] = true;
+            $t = $a['tarih'] instanceof DateTimeInterface ? $a['tarih']->getTimestamp() : strtotime((string)$a['tarih']);
+            if ($t && ($enEski === null || $t < $enEski)) {
+                $enEski = $t;
+            }
+        }
+
+        // Kayıtlar sipariş oluşunca yazılır; bir gün pay bırakılır
+        $baslangic = gmdate('Y-m-d\TH:i:s\Z', ($enEski ?: time() - $gun * 86400) - 86400);
+        $aralikUs  = (int)round((float)$this->ayar('OdemeIstekAraligiSaniye', 1) * 1000000);
+
+        // order_id → PAYMENT dışındaki kayıtlar (yalnız aday siparişler)
+        $gruplar = [];
+        $token   = null;
+        $sayfa   = 0;
+        do {
+            if ($sayfa > 0 && $aralikUs > 0) {
+                usleep($aralikUs);
+            }
+            $sorgu = $this->magazaParametresi() + ['date_created_from' => $baslangic, 'limit' => 100];
+            if ($token !== null) {
+                $sorgu['page_token'] = $token;
+            }
+            $sonuc = $this->istek('GET', '/sellerpayment/transactions_logs', null, $sorgu, 'Ödeme (TL01)');
+            if (!$sonuc['basarili']) {
+                return ['basarili' => false, 'hata' => $sonuc['hata'], 'adet' => 0];
+            }
+            foreach ($sonuc['veri']['data'] ?? [] as $k) {
+                $siparis = (string)($k['entities']['order']['id'] ?? '');
+                if ($siparis === '' || !isset($paketler[$siparis]) || strtoupper((string)($k['type'] ?? '')) === 'PAYMENT') {
+                    continue;
+                }
+                $gruplar[$siparis][] = $k;
+            }
+            $token = $sonuc['veri']['next_page_token'] ?? null;
+            $sayfa++;
+        } while ($token && $sayfa < 500);
+
+        $adet  = 0;
+        $simdi = date('Y-m-d H:i:s');
+        foreach ($gruplar as $paket => $kayitlar) {
+            $net        = 0.0;
+            $odenmis    = 0;
+            $belgeTarih = null;
+            $belgeNo    = [];
+            foreach ($kayitlar as $k) {
+                $net += (float)($k['amount'] ?? 0);
+                if (strtoupper((string)($k['payment_state'] ?? '')) === 'PAID') {
+                    $odenmis++;
+                }
+                $t = $this->isoTarih($k['accounting_document_creation_date'] ?? null);
+                if ($t && (!$belgeTarih || $t > $belgeTarih)) {
+                    $belgeTarih = $t;
+                }
+                if (!empty($k['accounting_document_number'])) {
+                    $belgeNo[(string)$k['accounting_document_number']] = true;
+                }
+            }
+            $odendi = $odenmis === count($kayitlar);
+
+            if ($this->db->update('PazaryeriSiparisleri', [
+                'PazaryeriSiparisleri_OdemeDurumu'          => $odendi ? 'odendi' : 'bekliyor',
+                'PazaryeriSiparisleri_OdemeTarihi'          => $odendi ? $belgeTarih : null,
+                'PazaryeriSiparisleri_OdenenTutar'          => round($net, 2),
+                'PazaryeriSiparisleri_OdemeReferans'        => $belgeNo ? mb_substr(implode(',', array_keys($belgeNo)), 0, 100, 'UTF-8') : null,
+                'PazaryeriSiparisleri_OdemeGuncellemeTarihi' => $simdi,
+            ], [
+                'PazaryeriSiparisleri_EntegrasyonKanallari_id' => $this->kanalId,
+                'PazaryeriSiparisleri_PaketNo'                 => (string)$paket,
+            ])) {
+                $adet++;
+            }
+        }
+
+        return ['basarili' => true, 'hata' => '', 'adet' => $adet, 'kayit' => count($paketler), 'sayfa' => $sayfa];
     }
 
     /** [{code, value}, ...] → [code => value] */

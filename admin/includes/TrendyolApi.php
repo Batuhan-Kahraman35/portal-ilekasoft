@@ -350,6 +350,132 @@ class TrendyolApi extends PazaryeriApi
         return ['basarili' => true, 'hata' => '', 'adet' => $adet, 'kayit' => count($komisyonlar)];
     }
 
+    /**
+     * Cari ekstre (settlements) kayıtları. Tarih filtresi işlem (teslim / iade) tarihidir,
+     * aralık en fazla 15 gün, sayfa boyutu en fazla 1000.
+     * @param string $tip Sale | Return
+     */
+    private function ekstreKayitlari($tip, $baslangic, $bitis)
+    {
+        $kayitlar = [];
+        foreach ($this->tarihDilimle($baslangic, $bitis, 15) as $dilim) {
+            $sayfa = 0;
+            do {
+                $sonuc = $this->istek('GET',
+                    '/integration/finance/che/sellers/' . $this->saticiId() . '/settlements', null, [
+                        'transactionType' => $tip,
+                        'startDate'       => $dilim['bas'] * 1000,
+                        'endDate'         => $dilim['bit'] * 1000,
+                        'page'            => $sayfa,
+                        'size'            => 1000
+                    ], 'Ödeme (Cari Ekstre ' . $tip . ')');
+
+                if (!$sonuc['basarili']) {
+                    return ['basarili' => false, 'hata' => $sonuc['hata'], 'kayitlar' => []];
+                }
+                foreach ($sonuc['veri']['content'] ?? [] as $r) {
+                    $kayitlar[] = $r;
+                }
+                $sayfa++;
+            } while ($sayfa < (int)($sonuc['veri']['totalPages'] ?? 0));
+        }
+        return ['basarili' => true, 'hata' => '', 'kayitlar' => $kayitlar];
+    }
+
+    /**
+     * Ödeme durumunu cari ekstreden paket bazında siparişlere yazar (yetenek: odeme).
+     * Satış kaydı teslimde oluşur; her adet ayrı kayıttır.
+     *   paymentDate    : vade (hakediş) tarihi
+     *   paymentOrderId : ödeme emri; vade gelmeden de atanabilir
+     * Ödendi = paketin tüm satış kayıtlarında ödeme emri var ve vade geçmiş. Aksi halde bekliyor.
+     * Ödenen tutar = satış sellerRevenue − aynı sipariş + barkoddaki iade sellerRevenue (net hakediş).
+     * Teslim edilmemiş siparişin kaydı yoktur, ödeme kolonları boş kalır.
+     * Ödeme emri teslimden ~4-5 hafta sonra kesinleştiği için aralık en az 'OdemeSenkronGun' (varsayılan 45) gündür.
+     */
+    public function odemeleriSenkronla($gunSayisi = 0)
+    {
+        $gun       = max((int)$gunSayisi, (int)$this->ayar('OdemeSenkronGun', 45));
+        $bitis     = time();
+        $baslangic = $bitis - ($gun * 86400);
+
+        $satis = $this->ekstreKayitlari('Sale', $baslangic, $bitis);
+        if (!$satis['basarili']) {
+            return ['basarili' => false, 'hata' => $satis['hata'], 'adet' => 0];
+        }
+        $iade = $this->ekstreKayitlari('Return', $baslangic, $bitis);
+        if (!$iade['basarili']) {
+            return ['basarili' => false, 'hata' => $iade['hata'], 'adet' => 0];
+        }
+
+        // Paket bazında topla (paket no yoksa sipariş no)
+        $paketler = [];
+        foreach ($satis['kayitlar'] as $r) {
+            $paketNo   = (string)($r['shipmentPackageId'] ?? '');
+            $siparisNo = (string)($r['orderNumber'] ?? '');
+            if ($paketNo === '' && $siparisNo === '') {
+                continue;
+            }
+            $a = $paketNo !== '' ? $paketNo : 'S:' . $siparisNo;
+            $paketler[$a] ??= ['paketNo' => $paketNo, 'siparisNo' => $siparisNo, 'net' => 0.0,
+                               'kayit' => 0, 'odenmis' => 0, 'vade' => 0, 'ref' => [], 'barkod' => []];
+
+            $vade   = !empty($r['paymentDate']) ? (int)((int)$r['paymentDate'] / 1000) : 0;
+            $odendi = !empty($r['paymentOrderId']) && $vade > 0 && $vade <= $bitis;
+
+            $paketler[$a]['net']     += (float)($r['sellerRevenue'] ?? 0);
+            $paketler[$a]['kayit']   += 1;
+            $paketler[$a]['odenmis'] += $odendi ? 1 : 0;
+            $paketler[$a]['vade']     = max($paketler[$a]['vade'], $vade);
+            if (!empty($r['paymentOrderId'])) {
+                $paketler[$a]['ref'][(string)$r['paymentOrderId']] = true;
+            }
+            $paketler[$a]['barkod'][(string)($r['barcode'] ?? '')] = true;
+        }
+
+        // İadeler: aynı siparişte aynı barkodu satan pakete, yoksa siparişin ilk paketine düşülür
+        foreach ($iade['kayitlar'] as $r) {
+            $siparisNo = (string)($r['orderNumber'] ?? '');
+            $barkod    = (string)($r['barcode'] ?? '');
+            $hedef = null;
+            foreach ($paketler as $a => $p) {
+                if ($p['siparisNo'] !== $siparisNo) {
+                    continue;
+                }
+                $hedef ??= $a;
+                if (isset($p['barkod'][$barkod])) {
+                    $hedef = $a;
+                    break;
+                }
+            }
+            if ($hedef !== null) {
+                $paketler[$hedef]['net'] -= (float)($r['sellerRevenue'] ?? 0);
+            }
+        }
+
+        $adet  = 0;
+        $simdi = date('Y-m-d H:i:s');
+        foreach ($paketler as $p) {
+            $alanlar = [
+                'PazaryeriSiparisleri_OdemeDurumu'          => $p['odenmis'] === $p['kayit'] ? 'odendi' : 'bekliyor',
+                'PazaryeriSiparisleri_OdemeTarihi'          => $p['vade'] > 0 ? date('Y-m-d H:i:s', $p['vade']) : null,
+                'PazaryeriSiparisleri_OdenenTutar'          => round($p['net'], 2),
+                'PazaryeriSiparisleri_OdemeReferans'        => $p['ref'] ? mb_substr(implode(',', array_keys($p['ref'])), 0, 100, 'UTF-8') : null,
+                'PazaryeriSiparisleri_OdemeGuncellemeTarihi' => $simdi,
+            ];
+            $kosul = ['PazaryeriSiparisleri_EntegrasyonKanallari_id' => $this->kanalId];
+            if ($p['paketNo'] !== '') {
+                $kosul['PazaryeriSiparisleri_PaketNo'] = $p['paketNo'];
+            } else {
+                $kosul['PazaryeriSiparisleri_SiparisNo'] = $p['siparisNo'];
+            }
+            if ($this->db->update('PazaryeriSiparisleri', $alanlar, $kosul)) {
+                $adet++;
+            }
+        }
+
+        return ['basarili' => true, 'hata' => '', 'adet' => $adet, 'kayit' => count($paketler)];
+    }
+
     /** Trendyol siparişi → nötr sipariş */
     private function siparisNotrle(array $s)
     {

@@ -1085,6 +1085,17 @@ function gorevPazaryeriSenkron(array $params, $db): array
                 }
             }
 
+            // Ödeme durumu finans servisinden (vade / ödeme emri); aralık en az pazaryerinin OdemeSenkronGun ayarı
+            if ($tip === 'hepsi' && $api->yetenek('odeme')) {
+                $r = $api->odemeleriSenkronla($gun);
+                if (!empty($r['basarili'])) {
+                    $satir[] = 'odeme ' . (int)$r['adet'] . ' paket';
+                } else {
+                    $satir[] = 'odeme HATA: ' . $r['hata'];
+                    $hatalar[] = $etiket;
+                }
+            }
+
             echo ($satir ? '[OK] ' : '[--] ') . $etiket . ': ' . ($satir ? implode(' | ', $satir) : 'yetenek yok') . "\n";
         } catch (Throwable $e) {
             echo "[HATA] {$etiket}: " . get_class($e) . ': ' . $e->getMessage() . "\n";

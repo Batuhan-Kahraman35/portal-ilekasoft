@@ -208,9 +208,15 @@ const KOMISYON_KALEM_JOIN = "
                AND c.PazaryeriSiparisKalemleri_Durum = 1
 " . KOMISYON_KDV_APPLY;
 
-/** Pazaryeri siparişleri ortak FROM + WHERE (iptal / iade hariç, sipariş tarihine göre) */
-function pazaryeriKosulu($firmaIdler, $kalemJoin = '')
+/**
+ * Pazaryeri siparişleri ortak FROM + WHERE (iptal / iade hariç, sipariş tarihine göre).
+ * $tarihli = false → tarih koşulu (ve iki ? parametresi) yok: Ödenmeyen tablosu tüm zamanları kapsar.
+ */
+function pazaryeriKosulu($firmaIdler, $kalemJoin = '', $tarihli = true)
 {
+    $tarih = $tarihli ? "
+          AND s.PazaryeriSiparisleri_SiparisTarihi >= CAST(? AS DATE)
+          AND s.PazaryeriSiparisleri_SiparisTarihi <  DATEADD(DAY, 1, CAST(? AS DATE))" : '';
     return "
         FROM dbo.PazaryeriSiparisleri s
         INNER JOIN dbo.EntegrasyonKanallari k
@@ -221,9 +227,7 @@ function pazaryeriKosulu($firmaIdler, $kalemJoin = '')
         LEFT JOIN dbo.Firmalar f
                 ON f.firma_id = k.EntegrasyonKanallari_Firmalar_id
         WHERE s.PazaryeriSiparisleri_Durum = 1
-          AND ISNULL(s.PazaryeriSiparisleri_DurumKod, '') NOT IN ('iptal', 'iade')
-          AND s.PazaryeriSiparisleri_SiparisTarihi >= CAST(? AS DATE)
-          AND s.PazaryeriSiparisleri_SiparisTarihi <  DATEADD(DAY, 1, CAST(? AS DATE))
+          AND ISNULL(s.PazaryeriSiparisleri_DurumKod, '') NOT IN ('iptal', 'iade')$tarih
           " . firmaKosulu($firmaIdler, 'k.EntegrasyonKanallari_Firmalar_id') . "
     ";
 }
@@ -323,6 +327,89 @@ function komisyonsuzOzet($bas, $bit, $firmaIdler, array $kirilimSecim = [])
         'kalem'   => (int)($r['kalem'] ?? 0),
         'tutar'   => round((float)($r['tutar'] ?? 0), 2),
     ];
+}
+
+// =====================================================================
+// Ödenen / Ödenmeyen: pazaryerinin finans servisinden gelen sipariş ödeme durumu
+// (PazaryeriSiparisleri_OdemeDurumu: odendi | bekliyor | NULL = henüz kayıt yok, ör. teslim edilmedi).
+// Kapsam satış kaynağıyla aynıdır (pazaryeriKosulu: sipariş tarihi, iptal / iade hariç):
+// ödenen + ödenmeyen = satış kartı. Ödeme servisi olmayan pazaryeri (yetenek 'odeme' kapalı)
+// ödenmeyene sayılmaz, "ödeme bilgisi yok" olarak ayrı gösterilir.
+// =====================================================================
+
+/** Pazaryerinin ödeme servisi var mı (p = tanim_Pazaryerleri) */
+const ODEME_DESTEKLI_SQL = "ISNULL(JSON_VALUE(p.Pazaryerleri_Yetenekler, '$.odeme'), 'false') = 'true'";
+
+/** Siparişin ödemesi alınmış mı (s = PazaryeriSiparisleri) */
+const ODENDI_SQL = "s.PazaryeriSiparisleri_OdemeDurumu = 'odendi'";
+
+/** Sipariş komisyonu (ko.komisyon, KDV hariç) + KDV oranı (kkdv): odemeOzet sorgularının ortak JOIN'i */
+const ODEME_KOMISYON_APPLY = "
+        OUTER APPLY (
+            SELECT SUM(c.PazaryeriSiparisKalemleri_KomisyonTutar) AS komisyon
+            FROM dbo.PazaryeriSiparisKalemleri c
+            WHERE c.PazaryeriSiparisKalemleri_PazaryeriSiparisleri_id = s.PazaryeriSiparisleri_id
+              AND c.PazaryeriSiparisKalemleri_Durum = 1
+        ) ko
+" . KOMISYON_KDV_APPLY;
+
+/**
+ * Pazaryeri × firma ödeme özeti.
+ *   odenen    : tarih aralığındaki (sipariş tarihi) ödenmiş siparişler; satış kırılımıyla aynı kapsam
+ *   odenmeyen : tarihten bağımsız, tüm zamanların ödenmemiş siparişleri (iptal / iade hariç);
+ *               ödeme servisi olmayan pazaryerinde tüm siparişler (destekli = 0 → "bilgi yok")
+ */
+function odemeOzet($bas, $bit, $firmaIdler)
+{
+    $db = Database::getInstance();
+    $odendi = ODENDI_SQL;
+
+    $odenen = $db->fetchAll("
+        SELECT p.Pazaryerleri_id                                                       AS pazaryeri_id,
+               k.EntegrasyonKanallari_Firmalar_id                                      AS firma_id,
+               MAX(CASE WHEN " . ODEME_DESTEKLI_SQL . " THEN 1 ELSE 0 END)              AS destekli,
+               SUM(CASE WHEN $odendi THEN 1 ELSE 0 END)                                AS adet,
+               SUM(CASE WHEN $odendi THEN ISNULL(s.PazaryeriSiparisleri_ToplamTutar, 0) ELSE 0 END) AS tutar,
+               SUM(CASE WHEN $odendi THEN ISNULL(ko.komisyon, 0) * " . KOMISYON_KDV_CARPAN . " ELSE 0 END) AS komisyon,
+               CONVERT(VARCHAR(10), MAX(CASE WHEN $odendi THEN s.PazaryeriSiparisleri_OdemeTarihi END), 120) AS son_tarih
+        " . pazaryeriKosulu($firmaIdler, ODEME_KOMISYON_APPLY) . "
+        GROUP BY p.Pazaryerleri_id, k.EntegrasyonKanallari_Firmalar_id
+    ", [$bas, $bit]) ?: [];
+
+    $odenmeyen = $db->fetchAll("
+        SELECT p.Pazaryerleri_id                                                       AS pazaryeri_id,
+               p.Pazaryerleri_Ad                                                       AS pazaryeri_ad,
+               k.EntegrasyonKanallari_Firmalar_id                                      AS firma_id,
+               " . FIRMA_AD_SQL . "                                                    AS firma_adi,
+               MAX(CASE WHEN " . ODEME_DESTEKLI_SQL . " THEN 1 ELSE 0 END)              AS destekli,
+               COUNT(*)                                                                AS adet,
+               SUM(ISNULL(s.PazaryeriSiparisleri_ToplamTutar, 0))                      AS tutar,
+               SUM(ISNULL(ko.komisyon, 0) * " . KOMISYON_KDV_CARPAN . ")              AS komisyon,
+               -- Vadesi geçtiği halde ödenmemiş (ödeme emri oluşmamış) siparişler
+               SUM(CASE WHEN s.PazaryeriSiparisleri_OdemeDurumu = 'bekliyor'
+                         AND s.PazaryeriSiparisleri_OdemeTarihi < CAST(GETDATE() AS DATE) THEN 1 ELSE 0 END) AS geciken_adet,
+               CONVERT(VARCHAR(10), MIN(s.PazaryeriSiparisleri_SiparisTarihi), 120)   AS ilk_siparis,
+               CONVERT(VARCHAR(10), MAX(s.PazaryeriSiparisleri_OdemeTarihi), 120)     AS son_tarih
+        " . pazaryeriKosulu($firmaIdler, ODEME_KOMISYON_APPLY, false) . "
+          AND ISNULL(s.PazaryeriSiparisleri_OdemeDurumu, '') <> 'odendi'
+        GROUP BY p.Pazaryerleri_id, p.Pazaryerleri_Ad, k.EntegrasyonKanallari_Firmalar_id, f.firma_adi, f.firma_unvan
+    ") ?: [];
+
+    $bicim = fn($r) => [
+        'pazaryeri_id' => (int)$r['pazaryeri_id'],
+        'pazaryeri_ad' => (string)($r['pazaryeri_ad'] ?? ''),
+        'firma_id'     => (int)$r['firma_id'],   // 0 → firmasız (kırılımla aynı)
+        'firma_adi'    => (string)($r['firma_adi'] ?? ''),
+        'destekli'     => (bool)$r['destekli'],
+        'adet'         => (int)$r['adet'],
+        'tutar'        => round((float)$r['tutar'], 2),
+        'komisyon'     => round((float)$r['komisyon'], 2),
+        'geciken_adet' => (int)($r['geciken_adet'] ?? 0),
+        'ilk_siparis'  => $r['ilk_siparis'] ?? null,
+        'son_tarih'    => $r['son_tarih'],
+    ];
+
+    return ['odenen' => array_map($bicim, $odenen), 'odenmeyen' => array_map($bicim, $odenmeyen)];
 }
 
 /**
@@ -719,6 +806,8 @@ const DETAY_TURLERI = [
     'satis'              => ['ad' => 'Pazaryeri satışları'],
     'komisyon_pazaryeri' => ['ad' => 'Pazaryeri komisyonu'],
     'komisyonsuz'        => ['ad' => 'Komisyonu hesaplanmamış ciro', 'anahtarsiz' => true],
+    'satis_odenen'       => ['ad' => 'Ödenen siparişler'],
+    'satis_odenmeyen'    => ['ad' => 'Ödenmeyen siparişler'],
 ];
 
 /** Firma görünen adı (f = Firmalar takma adı; sıralama ve dış SELECT aynı ifadeyi kullanır) */
@@ -766,13 +855,24 @@ function detayTanim(array $d, array $f)
     $tur = $d['tur'];
     $p   = [$f['bas'], $f['bit']];
 
+    // Ödenen / Ödenmeyen kartı: satış detayı + ödeme durumu koşulu (odemeOzet ile aynı tanım).
+    // Ödenmeyen tarihten bağımsızdır (tüm zamanlar).
+    if ($tur === 'satis_odenen' || $tur === 'satis_odenmeyen') {
+        $t = detayTanim(['tur' => 'satis', 'tarihsiz' => $tur === 'satis_odenmeyen'] + $d, $f);
+        $t['taban'] .= $tur === 'satis_odenen'
+            ? ' AND ' . ODENDI_SQL . ' '
+            : ' AND ' . ODEME_DESTEKLI_SQL . " AND ISNULL(s.PazaryeriSiparisleri_OdemeDurumu, '') <> 'odendi' ";
+        return $t;
+    }
+
     switch ($tur) {
         case 'satis':
+            $tarihli = empty($d['tarihsiz']);
             return [
-                'taban'  => pazaryeriKosulu($f['firmaIdler'])
+                'taban'  => pazaryeriKosulu($f['firmaIdler'], '', $tarihli)
                           . anahtarIdKosulu($d['anahtarlar'], 's.PazaryeriSiparisleri_Pazaryerleri_id')
                           . satirFirmaKosulu($d['satirFirma'], 'k.EntegrasyonKanallari_Firmalar_id'),
-                'params' => $p,
+                'params' => $tarihli ? $p : [],
                 'id'     => 's.PazaryeriSiparisleri_id',
                 'ozet'   => 'COUNT(*) AS adet, ISNULL(SUM(ISNULL(s.PazaryeriSiparisleri_ToplamTutar, 0)), 0) AS toplam',
                 'ara'    => 's.PazaryeriSiparisleri_SiparisNo LIKE ? OR s.PazaryeriSiparisleri_MusteriAdi LIKE ?
@@ -789,6 +889,9 @@ function detayTanim(array $d, array $f)
                     5 => 's.PazaryeriSiparisleri_MusteriAdi',
                     7 => 's.PazaryeriSiparisleri_DurumKod',
                     10 => 's.PazaryeriSiparisleri_ToplamTutar',
+                    12 => 's.PazaryeriSiparisleri_OdemeDurumu',
+                    13 => 's.PazaryeriSiparisleri_OdemeTarihi',
+                    14 => 's.PazaryeriSiparisleri_OdenenTutar',
                 ],
                 // Kalem sayısı, komisyon ve ürün adları yalnız bu sayfanın satırlarına (ağır alt sorgu CTE'de yok)
                 'dis' => "
@@ -803,7 +906,11 @@ function detayTanim(array $d, array $f)
                            kl.adet                                                    AS kalem,
                            ur.urunler                                                 AS urunler,
                            kl.komisyon                                                AS komisyon,
-                           ISNULL(s.PazaryeriSiparisleri_ToplamTutar, 0)              AS tutar
+                           ISNULL(s.PazaryeriSiparisleri_ToplamTutar, 0)              AS tutar,
+                           s.PazaryeriSiparisleri_OdemeDurumu                         AS odeme_durumu,
+                           CONVERT(VARCHAR(10), s.PazaryeriSiparisleri_OdemeTarihi, 120) AS odeme_tarihi,
+                           s.PazaryeriSiparisleri_OdenenTutar                         AS odenen_net,
+                           CASE WHEN " . ODEME_DESTEKLI_SQL . " THEN 1 ELSE 0 END    AS odeme_destekli
                     FROM sayfa x
                     INNER JOIN dbo.PazaryeriSiparisleri s ON s.PazaryeriSiparisleri_id = x.id
                     INNER JOIN dbo.EntegrasyonKanallari k ON k.EntegrasyonKanallari_id = s.PazaryeriSiparisleri_EntegrasyonKanallari_id
@@ -844,6 +951,10 @@ function detayTanim(array $d, array $f)
                     'komisyon'   => $r['komisyon'] !== null ? round((float)$r['komisyon'], 2) : null,
                     'komisyon_yuzde' => yuzdeOran($r['komisyon'], $r['tutar']),
                     'tutar'      => round((float)$r['tutar'], 2),
+                    // Ödeme: servisi olmayan pazaryerinde 'bilgi yok'; servis var ama kayıt yoksa (teslim edilmedi) 'kayit yok'
+                    'odeme_durumu' => !(int)$r['odeme_destekli'] ? 'bilgi yok' : (string)($r['odeme_durumu'] ?? 'kayit yok'),
+                    'odeme_tarihi' => $r['odeme_tarihi'],
+                    'odenen_net'   => $r['odenen_net'] !== null ? round((float)$r['odenen_net'], 2) : null,
                 ],
             ];
 
@@ -1056,6 +1167,7 @@ const DETAY_EXCEL_KOLONLARI = [
         ['Kanal', 'kanal', 'metin'], ['Firma', 'firma', 'metin'], ['Müşteri', 'musteri', 'metin'],
         ['Ürün', 'urunler', 'metin'], ['Durum', 'durum', 'metin'], ['Kalem', 'kalem', 'sayi'], ['Komisyon (KDV Dahil)', 'komisyon', 'para'],
         ['Tutar (KDV Dahil)', 'tutar', 'para'], ['Komisyon / Tutar (%)', 'komisyon_yuzde', 'sayi'],
+        ['Ödeme Durumu', 'odeme_durumu', 'metin'], ['Ödeme / Vade Tarihi', 'odeme_tarihi', 'metin'], ['Net Hakediş', 'odenen_net', 'para'],
     ],
     'komisyon_pazaryeri' => [
         ['Sipariş Tarihi', 'tarih', 'metin'], ['Sipariş No', 'siparis_no', 'metin'], ['Pazaryeri', 'pazaryeri', 'metin'],
@@ -1072,10 +1184,16 @@ const DETAY_EXCEL_KOLONLARI = [
     ],
 ];
 
+/** Detay türünün Excel kolonları (ödenen / ödenmeyen sipariş detayı satış kolonlarını kullanır) */
+function detayExcelKolonlari($tur)
+{
+    return DETAY_EXCEL_KOLONLARI[$tur] ?? DETAY_EXCEL_KOLONLARI[strtok($tur, '_')];
+}
+
 /** Detay satırı → Excel hücreleri */
 function detayExcelSatir($tur, array $s)
 {
-    return array_map(fn($k) => ($s[$k[1]] ?? null) === null ? '' : ['deger' => $s[$k[1]], 'tur' => $k[2]], DETAY_EXCEL_KOLONLARI[$tur]);
+    return array_map(fn($k) => ($s[$k[1]] ?? null) === null ? '' : ['deger' => $s[$k[1]], 'tur' => $k[2]], detayExcelKolonlari($tur));
 }
 
 /** Ayar modalı verisi: tüm kaynak tanımları */
@@ -1210,6 +1328,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     exit;
                 }
                 echo json_encode(['success' => true, 'data' => komisyonsuzOzet($f['bas'], $f['bit'], $f['firmaIdler'], $f['kirilim'])], $jsonBayrak);
+                exit;
+
+            // ---------------------------------------------------------
+            // Ödenen / Ödenmeyen kartları: sipariş ödeme durumu özeti (rapordan sonra ayrı çağrı)
+            case 'odeme':
+                header('Content-Type: application/json; charset=utf-8');
+                $f = filtreCoz($_POST, $kisitFirmaId);
+                if (isset($f['hata'])) {
+                    echo json_encode(['success' => false, 'message' => $f['hata']], $jsonBayrak);
+                    exit;
+                }
+                echo json_encode(['success' => true, 'data' => odemeOzet($f['bas'], $f['bit'], $f['firmaIdler'])], $jsonBayrak);
                 exit;
 
             // ---------------------------------------------------------
@@ -1404,7 +1534,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $xlsx->satir(['Not: ' . number_format($sonuc['recordsFiltered'], 0, ',', '.') . ' kaydın ilk '
                             . number_format(DETAY_EXCEL_EN_FAZLA, 0, ',', '.') . ' tanesi yazıldı; aralığı daraltın.']);
                     }
-                    $xlsx->satir(array_map(fn($k) => ['deger' => $k[0], 'tur' => 'baslik'], DETAY_EXCEL_KOLONLARI[$d['tur']]));
+                    $xlsx->satir(array_map(fn($k) => ['deger' => $k[0], 'tur' => 'baslik'], detayExcelKolonlari($d['tur'])));
                     foreach ($sonuc['data'] as $satir) {
                         $xlsx->satir(detayExcelSatir($d['tur'], $satir));
                     }
@@ -1937,6 +2067,14 @@ $tanimUyariVar  = (bool)array_filter($tutarTanimlari, fn($t) => $t['uyari'] !== 
         let ibFiltre = null;         // InfoBox detayı: ekrandaki raporun filtresi (firma_ad dahil)
         let ibKomisyonsuz = null;    // InfoBox detayı: komisyonsuz özet {siparis, kalem, tutar}
 
+        // Ödenen / Ödenmeyen alanı olan kaynaklar (KAYNAK_SORGULARI kodları); hesap satış kırılımından yapılır
+        const ODEME_KAYNAKLARI = ['pazaryeri_satis'];
+        const ODEME_SATIS_KOD  = 'pazaryeri_satis';
+        // Sipariş ödeme durumu (sunucu: odendi | bekliyor | kayit yok | bilgi yok) → etiket / rozet
+        const ODEME_ETIKET = { 'odendi': 'Ödendi', 'bekliyor': 'Bekliyor', 'kayit yok': 'Teslim bekleniyor', 'bilgi yok': 'Bilgi yok' };
+        const ODEME_ROZET  = { 'odendi': 'text-bg-success', 'bekliyor': 'text-bg-warning', 'kayit yok': 'text-bg-light border', 'bilgi yok': 'text-bg-secondary' };
+        const trTarih = (t) => t ? String(t).slice(0, 10).split('-').reverse().join('.') : '—';
+
         /**
          * Kaynağın tüm kırılım satırları → detay türüne göre parçalar (anahtarlar birleşir, satır firması yok:
          * raporun firma filtresi ve kırılım seçimi zaten satırlara yansımış). adet / tutar
@@ -2018,7 +2156,12 @@ $tanimUyariVar  = (bool)array_filter($tutarTanimlari, fn($t) => $t['uyari'] !== 
                     + (oranli ? '<td class="text-end">' + oranYazi(t.tutar, t.baz) + '</td>' : '')
                     + '</tr></tfoot>'
                     + '</table></div></div></div></div>';
-            }).join(''));
+            }).join('')
+            // Satış ve Komisyon kartlarının altında, aynı ızgarada Ödenen / Ödenmeyen kartları (odemeYukle doldurur)
+            + (kaynaklar.some(k => ODEME_KAYNAKLARI.includes(k.kod))
+                ? '<div class="col-12 mb-3 odeme-alan text-center text-muted small py-2">'
+                  + '<span class="spinner-border spinner-border-sm me-1"></span>Ödemeler yükleniyor...</div>'
+                : ''));
 
             // Aylık tablo Genel Toplam: yalnız detayı olan kaynak hücreleri tıklanır
             $('#tblAylik tfoot td[data-kod]').each(function () {
@@ -2060,6 +2203,124 @@ $tanimUyariVar  = (bool)array_filter($tutarTanimlari, fn($t) => $t['uyari'] !== 
             }, 'json').fail(() => { if (no === raporIstekNo) $('#ibKomisyonsuz').text('-'); });
         }
 
+        // ---------------------------------------------------------------
+        // Ödenen / Ödenmeyen: pazaryerinin finans servisinden gelen sipariş ödeme durumu (sipariş bazında).
+        //   Ödenen    = tarih aralığında ödeme durumu 'odendi' olan siparişler (satış kırılımı kapsamında)
+        //   Ödenmeyen = tarihten bağımsız, tüm zamanların ödenmemiş siparişleri (firma filtresi ve kırılım seçimi geçerli)
+        //   Ödeme servisi olmayan pazaryeri ödenmeyene sayılmaz, "bilgi yok" satırı olarak gösterilir.
+        function odemeYukle(f, d, no) {
+            if (!$('.odeme-alan').length) return;
+            $.post('', Object.assign({ action: 'odeme' }, f), function (res) {
+                if (no !== raporIstekNo) return;
+                if (!res.success) { odemeHata(res.message || 'Ödeme bilgisi alınamadı'); return; }
+                odemeCiz(d, res.data || {}, f);
+            }, 'json').fail(() => { if (no === raporIstekNo) odemeHata('Ödeme bilgisi alınamadı'); });
+        }
+
+        function odemeHata(m) {
+            $('.odeme-alan').removeClass('text-muted').addClass('text-danger').text(m);
+        }
+
+        /**
+         * Ödenen: satış kırılımı (firma × pazaryeri) + tarihli ödenen özeti.
+         * Ödenmeyen: sunucudaki tarihsiz özet; kırılım seçiliyse yalnız seçili satış kırılımlarının pazaryerleri.
+         */
+        function odemeSatirlari(d, ozet) {
+            const satis = ((d.kirilim || {})[ODEME_SATIS_KOD]) || [];
+            const odenenOzet = ozet.odenen || [];
+
+            const odenen = satis.map(s => {
+                const pidler = (s.anahtarlar || []).map(Number);
+                const firmaId = Number(s.firma_id) || 0;
+                const o = odenenOzet.filter(x => x.firma_id === firmaId && pidler.includes(x.pazaryeri_id));
+                return {
+                    alt: s.alt_kirilim, firma_id: firmaId, firma_adi: s.firma_adi, anahtarlar: (s.anahtarlar || []).map(String),
+                    destekli: o.some(x => x.destekli),
+                    adet: o.reduce((a, x) => a + x.adet, 0),
+                    tutar: o.reduce((a, x) => a + x.tutar, 0),
+                    komisyon: o.reduce((a, x) => a + x.komisyon, 0),
+                    son: o.reduce((a, x) => (x.son_tarih && (!a || x.son_tarih > a)) ? x.son_tarih : a, null)
+                };
+            }).filter(s => s.destekli && s.adet);
+
+            const secili = (d.kirilimSecili || []).filter(k => k.split('|')[0] === ODEME_SATIS_KOD).map(k => k.split('|').slice(1).join('|'));
+            const odenmeyen = (ozet.odenmeyen || [])
+                .filter(x => !secili.length || secili.includes(x.pazaryeri_ad))
+                .map(x => ({
+                    alt: x.pazaryeri_ad, firma_id: x.firma_id, firma_adi: x.firma_adi || '(Firmasız)', anahtarlar: [String(x.pazaryeri_id)],
+                    destekli: x.destekli, adet: x.adet, tutar: x.tutar, komisyon: x.komisyon,
+                    geciken: x.geciken_adet, ilk: x.ilk_siparis, son: x.son_tarih
+                }));
+
+            return { odenen: odenen, odenmeyen: odenmeyen };
+        }
+
+        function odemeKart(baslik, aciklama, renk, ikon, basliklar, govde, alt) {
+            // Üstteki Satış / Komisyon kartlarıyla aynı ızgara: geniş ekranda yan yana, dar ekranda alt alta
+            return '<div class="col-12 col-xl-6 mb-3"><div class="card h-100" style="border-top:3px solid ' + renk + '">'
+                + '<div class="card-header py-2 d-flex align-items-center gap-2">'
+                + '<i class="bi ' + ikon + '" style="color:' + renk + '"></i>'
+                + '<div class="flex-grow-1"><div class="fw-semibold">' + baslik + '</div>'
+                + '<small class="text-muted">' + aciklama + '</small></div></div>'
+                + '<div class="card-body p-0"><div class="table-responsive"><table class="table table-sm table-striped mb-0 kirilim-tablo">'
+                + '<thead><tr>' + basliklar + '</tr></thead><tbody>' + govde + '</tbody>'
+                + '<tfoot><tr class="fw-bold">' + alt + '</tr></tfoot></table></div></div></div></div>';
+        }
+
+        function odemeCiz(d, ozet, f) {
+            const s = odemeSatirlari(d, ozet);
+            const odenen    = s.odenen.sort((a, b) => b.tutar - a.tutar);
+            const odenmeyen = s.odenmeyen.filter(x => x.destekli).sort((a, b) => b.tutar - a.tutar);
+            const bilgisiz  = s.odenmeyen.filter(x => !x.destekli).sort((a, b) => b.tutar - a.tutar);
+            const topla = (liste) => liste.reduce((a, x) => { a.adet += x.adet; a.tutar += x.tutar; a.komisyon += x.komisyon; return a; },
+                                                  { adet: 0, tutar: 0, komisyon: 0 });
+            const tOd = topla(odenen), tOm = topla(odenmeyen);
+
+            const bos = (n) => '<tr><td colspan="' + n + '" class="text-center text-muted">Kayıt yok</td></tr>';
+            const adHucre = (x, uyari) => '<td><span>' + kacis(x.alt) + '</span>'
+                + (uyari ? ' <i class="bi bi-exclamation-triangle-fill text-warning" title="' + kacis(uyari) + '"></i>' : '')
+                + '</td><td>' + kacis(x.firma_adi) + '</td>';
+            const adetHucre = (n) => '<td class="text-end">' + sayi(n) + '</td>';
+            const tutarHucre = (n, sinif) => '<td class="text-end tutar' + (sinif ? ' ' + sinif : '') + '">' + para(n) + '</td>';
+            const tarihHucre = (t) => '<td class="text-end text-nowrap">' + trTarih(t) + '</td>';
+            const gecikmeUyari = (x) => x.geciken ? sayi(x.geciken) + ' siparişin vadesi geçti ama ödeme emri oluşmadı' : '';
+            // Ödeme servisi olmayan pazaryeri: soluk satır, toplama girmez
+            const bilgisizSatir = (x) => '<tr class="text-muted" title="Bu pazaryerinin ödeme servisi bağlı değil; ödenip ödenmediği bilinmiyor">'
+                + adHucre(x) + '<td colspan="4" class="text-end fst-italic">ödeme bilgisi yok · ' + sayi(x.adet) + ' sipariş · '
+                + '<span class="tutar">' + para(x.tutar) + '</span></td></tr>';
+
+            // Satır → sipariş detayı (satış detayı + ödeme durumu koşulu); adet / tutar detay özetiyle karşılaştırılır
+            const detayliSatir = (tur, x, hucreler, kaynak, tarihsiz) => {
+                if (!x.adet) return '<tr>' + hucreler + '</tr>';
+                detayKayitlari.push({ tur: tur, anahtarlar: x.anahtarlar, satir_firma_id: x.firma_id, kaynak: kaynak, tarihsiz: !!tarihsiz,
+                                      alt: x.alt, firma: x.firma_adi, adet: x.adet, tutar: x.tutar, filtre: f });
+                return '<tr class="kirilim-satir" data-idx="' + (detayKayitlari.length - 1) + '" title="Siparişleri göster">' + hucreler + '</tr>';
+            };
+
+            const satisHtml =
+                odemeKart('Ödenen', 'Seçili tarih aralığında pazaryerinin ödediği siparişler', '#198754', 'bi-check2-circle',
+                    '<th>Kırılım</th><th>Firma</th><th class="text-end">Adet</th><th class="text-end">Tutar</th>'
+                    + '<th class="text-end text-nowrap" title="Tutar − pazaryeri komisyonu (KDV dahil)">Komisyon Hariç</th><th class="text-end text-nowrap">Son Ödeme</th>',
+                    odenen.length ? odenen.map(x => detayliSatir('satis_odenen', x,
+                        adHucre(x) + adetHucre(x.adet) + tutarHucre(x.tutar) + tutarHucre(x.tutar - x.komisyon) + tarihHucre(x.son),
+                        'Ödenen')).join('') : bos(6),
+                    '<td colspan="2">Toplam</td>' + adetHucre(tOd.adet) + tutarHucre(tOd.tutar) + tutarHucre(tOd.tutar - tOd.komisyon) + '<td></td>')
+                + odemeKart('Ödenmeyen', 'Tarihten bağımsız, tüm zamanlar: vadesi gelmemiş, teslim edilmemiş veya ödeme emri oluşmamış', '#dc3545', 'bi-hourglass-split',
+                    '<th>Kırılım</th><th>Firma</th><th class="text-end">Adet</th><th class="text-end">Tutar</th>'
+                    + '<th class="text-end text-nowrap" title="Tutar − pazaryeri komisyonu (KDV dahil)">Komisyon Hariç</th>'
+                    + '<th class="text-end text-nowrap" title="Bekleyen siparişlerin en geç vade / havale tarihi">Son Vade</th>',
+                    (odenmeyen.length || bilgisiz.length)
+                        ? odenmeyen.map(x => detayliSatir('satis_odenmeyen', x,
+                              adHucre(x, gecikmeUyari(x)) + adetHucre(x.adet) + tutarHucre(x.tutar, 'text-danger') + tutarHucre(x.tutar - x.komisyon) + tarihHucre(x.son),
+                              'Ödenmeyen', true)).join('')
+                          + bilgisiz.map(bilgisizSatir).join('')
+                        : bos(6),
+                    '<td colspan="2">Toplam</td>' + adetHucre(tOm.adet) + tutarHucre(tOm.tutar, 'text-danger') + tutarHucre(tOm.tutar - tOm.komisyon) + '<td></td>');
+
+            // Yer tutucu iki kartla değişir (kartlar #kirilimKartlari ızgarasının doğrudan kolonları olur)
+            $('.odeme-alan').replaceWith(satisHtml);
+        }
+
         function raporYukle() {
             const f = filtreVerisi();
             if (!filtreGecerli(f)) return;
@@ -2082,10 +2343,12 @@ $tanimUyariVar  = (bool)array_filter($tutarTanimlari, fn($t) => $t['uyari'] !== 
                 atlananCiz(d.atlanan);
                 grafikCiz(d.aylar);
                 tabloCiz(d);
-                kirilimCiz(d, Object.assign({}, f, {
+                const kf = Object.assign({}, f, {
                     firma_ad: $('#fFirma option:selected').text() || 'Tüm firmalar'
-                }));
+                });
+                kirilimCiz(d, kf);
                 komisyonsuzYukle(f, d.ozet.gelir, no);
+                odemeYukle(kf, d, no);
             }, 'json')
             .fail(() => showToast('Sunucu hatası', 'error'))
             .always(() => { if (no === raporIstekNo) $('#btnFiltrele').prop('disabled', false); });
@@ -2170,7 +2433,12 @@ $tanimUyariVar  = (bool)array_filter($tutarTanimlari, fn($t) => $t['uyari'] !== 
                     { title: 'Komisyon (KDV Dahil)', data: 'komisyon', orderable: false, className: 'text-end tutar text-danger',
                       render: (v) => v === null ? '<span class="text-muted" title="Komisyon henüz yok: pazaryeri teslim sonrası bildirir">—</span>' : para(v) },
                     { title: 'Tutar (KDV Dahil)', data: 'tutar', className: 'text-end tutar', render: para },
-                    { title: '<span title="' + ORAN_IPUCU + '">Kom. / Tutar</span>', data: 'komisyon_yuzde', orderable: false, className: 'text-end', render: yuzde }
+                    { title: '<span title="' + ORAN_IPUCU + '">Kom. / Tutar</span>', data: 'komisyon_yuzde', orderable: false, className: 'text-end', render: yuzde },
+                    { title: 'Ödeme', data: 'odeme_durumu', render: (v) => '<span class="badge ' + (ODEME_ROZET[v] || 'text-bg-light border') + '">'
+                        + kacis(ODEME_ETIKET[v] || v || '-') + '</span>' },
+                    { title: '<span title="Ödendiyse ödeme, bekliyorsa vade tarihi">Ödeme / Vade</span>', data: 'odeme_tarihi', className: 'text-nowrap', render: trTarih },
+                    { title: '<span title="Komisyon ve kesintiler düşülmüş, satıcıya geçen tutar">Net Hakediş</span>', data: 'odenen_net',
+                      className: 'text-end tutar', render: (v) => v === null ? '—' : para(v) }
                 ]
             },
             komisyon_pazaryeri: {
@@ -2212,6 +2480,9 @@ $tanimUyariVar  = (bool)array_filter($tutarTanimlari, fn($t) => $t['uyari'] !== 
                 ]
             }
         };
+        // Ödenen / Ödenmeyen kartı detayı: satış detayıyla aynı kolonlar (sunucuda satış tanımı + ödeme koşulu)
+        DETAY_KOLONLARI.satis_odenen    = Object.assign({}, DETAY_KOLONLARI.satis, { ikon: 'bi-check2-circle' });
+        DETAY_KOLONLARI.satis_odenmeyen = Object.assign({}, DETAY_KOLONLARI.satis, { ikon: 'bi-hourglass-split' });
 
         let detayParam = null;   // {tur, anahtarlar, satir_firma_id, firma_id, bas_tarih, bit_tarih}
         let detayKayit = null;   // tıklanan kırılım satırı (başlık / özet metni için)
@@ -2311,7 +2582,8 @@ $tanimUyariVar  = (bool)array_filter($tutarTanimlari, fn($t) => $t['uyari'] !== 
             if (!a || !a.parcalar.length) return;
             const f = a.filtre;
             detayAcilis = a;
-            $('#detayBaslik').text(a.kaynak + ' – ' + a.alt + ' – ' + a.firma + ' (' + f.bas_tarih + ' – ' + f.bit_tarih + ')');
+            $('#detayBaslik').text(a.kaynak + ' – ' + a.alt + ' – ' + a.firma + ' ('
+                + (a.tarihsiz ? 'tüm zamanlar' : f.bas_tarih + ' – ' + f.bit_tarih) + ')');
             $('#detayKapsam').text('Filtre: ' + f.firma_ad);
             $('#detaySekmeler').toggleClass('d-none', a.parcalar.length < 2).html(a.parcalar.map((p, i) =>
                 '<li class="nav-item"><button type="button" class="nav-link py-1" data-i="' + i + '">'
@@ -2328,7 +2600,7 @@ $tanimUyariVar  = (bool)array_filter($tutarTanimlari, fn($t) => $t['uyari'] !== 
         $('#kirilimKartlari').on('click', '.kirilim-satir', function () {
             const k = detayKayitlari[$(this).data('idx')];
             if (!k || !DETAY_KOLONLARI[k.tur]) return;
-            detayAc({ kaynak: k.kaynak, alt: k.alt, firma: k.firma, filtre: k.filtre,
+            detayAc({ kaynak: k.kaynak, alt: k.alt, firma: k.firma, filtre: k.filtre, tarihsiz: !!k.tarihsiz,
                       parcalar: [{ tur: k.tur, anahtarlar: k.anahtarlar, satir_firma_id: k.satir_firma_id, adet: k.adet, tutar: k.tutar }] });
         });
 
