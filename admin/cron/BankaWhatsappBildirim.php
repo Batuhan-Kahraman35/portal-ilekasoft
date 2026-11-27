@@ -148,7 +148,8 @@ function sendWhatsAppNotification(array $hareket): bool
 
         // Firma adı
         $firmaAdi = trim((string)($hareket['firma_adi'] ?? ''));
-        
+        $firmaEmoji = trim((string)($hareket['firma_renk_emoji'] ?? ''));
+
         // Hesap IBAN
         $hesapIban = trim((string)($hareket['hesap_iban'] ?? ''));
 
@@ -156,7 +157,7 @@ function sendWhatsAppNotification(array $hareket): bool
         $mesaj = "💰 *YENİ ÖDEME ALINDI*\n\n";
         $mesaj .= "🏛️ *Banka:* $bankaAdi\n";
         if ($firmaAdi) {
-            $mesaj .= "🏢 *Firma:* $firmaAdi\n";
+            $mesaj .= "🏢 *Firma:* " . ($firmaEmoji ? "$firmaEmoji " : '') . "$firmaAdi\n";
         }
         if ($hesapIban) {
             $mesaj .= "🔢 *Hesap IBAN:* $hesapIban\n";
@@ -275,6 +276,7 @@ try {
             h.banka_HesapHareketleriDekontYolu,
             ISNULL(b.banka_adi, 'Bilinmeyen Banka') as banka_adi,
             ISNULL(f.firma_adi, '') as firma_adi,
+            ISNULL(f.firma_renk_emoji, '') as firma_renk_emoji,
             ISNULL(bh.bankaHesap_iban, '') as hesap_iban
         FROM banka_HesapHareketleri h
         LEFT JOIN banka_Hesap bh ON h.banka_HesapId = bh.bankaHesap_id
