@@ -606,7 +606,10 @@ class YapiKrediService extends BaseBankaService
             // Son hareketin bakiyesini DB'ye yaz
             if (!empty($result['data'])) {
                 $sonHareket = end($result['data']);
-                $sonBakiye = $sonHareket['bakiye'] ?? null;
+                // Ham veride bakiye alanı 'anlikBakiye' (normalize sonrası 'bakiye' olur)
+                $sonBakiye = ($sonHareket['anlikBakiye'] ?? '') !== ''
+                    ? (float) str_replace(',', '.', $sonHareket['anlikBakiye'])
+                    : null;
                 if ($sonBakiye !== null) {
                     $this->db->execute("
                         UPDATE banka_Hesap SET 
