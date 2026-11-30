@@ -1212,6 +1212,19 @@ class FaturaKesim
         $bulunan = [];
         $kesin   = false;
 
+        // Aynı siparişin diğer paketlerine kesilen faturalar (Trendyol paket bölmesi): çift sayılmaz
+        $kardes = $this->db->fetchAll("
+            SELECT LOWER(fa.Faturalar_ETTN) AS ettn
+            FROM dbo.PazaryeriSiparisleri s
+            INNER JOIN dbo.PazaryeriSiparisleri p
+                    ON p.PazaryeriSiparisleri_EntegrasyonKanallari_id = s.PazaryeriSiparisleri_EntegrasyonKanallari_id
+                   AND p.PazaryeriSiparisleri_SiparisNo = s.PazaryeriSiparisleri_SiparisNo
+                   AND p.PazaryeriSiparisleri_id <> s.PazaryeriSiparisleri_id
+            INNER JOIN dbo.Faturalar fa ON fa.Faturalar_id = p.PazaryeriSiparisleri_Faturalar_id
+            WHERE s.PazaryeriSiparisleri_id = ? AND fa.Faturalar_ETTN IS NOT NULL
+        ", [(int)$belge['kaynak_id']]) ?: [];
+        $kardesEttn = array_flip(array_column($kardes, 'ettn'));
+
         // 1) Pazaryeri kaydında fatura linki (bizim bildirimimiz değilse başka yerden yüklenmiş)
         $ham = json_decode((string)($s['ham'] ?? ''), true);
         $pyLink = is_array($ham) ? trim((string)($ham['invoiceLink'] ?? '')) : '';
@@ -1260,7 +1273,8 @@ class FaturaKesim
                         if (!$l['success']) { $hata = $l['message']; continue; }
                         foreach ($l['data'] ?? [] as $f) {
                             $ettn = strtolower((string)$f['ettn']);
-                            if ($ettn === '' || $ettn === $kendi || isset($bulunan[$ettn]) || !empty($f['iptal'])) continue;
+                            if ($ettn === '' || $ettn === $kendi || isset($kardesEttn[$ettn]) || isset($bulunan[$ettn])
+                                || !empty($f['iptal'])) continue;
                             $taslak = preg_match('/0{9}$/', (string)$f['fatura_no'])
                                    || ($tur === 'EARSIV' && trim((string)$f['durum']) === '' && trim((string)$f['gib_durum_kod']) === '');
                             if ($taslak || abs((float)$f['tutar'] - $tutar) > self::TOPLAM_TOLERANS
