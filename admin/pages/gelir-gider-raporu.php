@@ -2306,16 +2306,17 @@ $tanimUyariVar  = (bool)array_filter($tutarTanimlari, fn($t) => $t['uyari'] !== 
                         'Ödenen')).join('') : bos(6),
                     '<td colspan="2">Toplam</td>' + adetHucre(tOd.adet) + tutarHucre(tOd.tutar) + tutarHucre(tOd.tutar - tOd.komisyon) + '<td></td>')
                 + odemeKart('Ödenmeyen', 'Tarihten bağımsız, tüm zamanlar: vadesi gelmemiş, teslim edilmemiş veya ödeme emri oluşmamış', '#dc3545', 'bi-hourglass-split',
-                    '<th>Kırılım</th><th>Firma</th><th class="text-end">Adet</th><th class="text-end">Tutar</th>'
+                    '<th>Kırılım</th><th>Firma</th><th class="text-end">Adet</th>'
                     + '<th class="text-end text-nowrap" title="Tutar − pazaryeri komisyonu (KDV dahil)">Komisyon Hariç</th>'
+                    + '<th class="text-end">Tutar</th>'
                     + '<th class="text-end text-nowrap" title="Bekleyen siparişlerin en geç vade / havale tarihi">Son Vade</th>',
                     (odenmeyen.length || bilgisiz.length)
                         ? odenmeyen.map(x => detayliSatir('satis_odenmeyen', x,
-                              adHucre(x, gecikmeUyari(x)) + adetHucre(x.adet) + tutarHucre(x.tutar, 'text-danger') + tutarHucre(x.tutar - x.komisyon) + tarihHucre(x.son),
+                              adHucre(x, gecikmeUyari(x)) + adetHucre(x.adet) + tutarHucre(x.tutar - x.komisyon, 'text-danger') + tutarHucre(x.tutar) + tarihHucre(x.son),
                               'Ödenmeyen', true)).join('')
                           + bilgisiz.map(bilgisizSatir).join('')
                         : bos(6),
-                    '<td colspan="2">Toplam</td>' + adetHucre(tOm.adet) + tutarHucre(tOm.tutar, 'text-danger') + tutarHucre(tOm.tutar - tOm.komisyon) + '<td></td>');
+                    '<td colspan="2">Toplam</td>' + adetHucre(tOm.adet) + tutarHucre(tOm.tutar - tOm.komisyon, 'text-danger') + tutarHucre(tOm.tutar) + '<td></td>');
 
             // Yer tutucu iki kartla değişir (kartlar #kirilimKartlari ızgarasının doğrudan kolonları olur)
             $('.odeme-alan').replaceWith(satisHtml);

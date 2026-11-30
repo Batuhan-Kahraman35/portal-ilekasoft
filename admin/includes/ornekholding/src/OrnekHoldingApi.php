@@ -644,6 +644,57 @@ class OrnekHoldingApi
         return $sonuc;
     }
 
+    /**
+     * e-Arşiv faturasını iptal et (CancelEArchiveInvoice). Geri alınamaz.
+     * e-Fatura bu yolla iptal edilemez (alıcının iade faturası / GİB iptal talebi gerekir).
+     * Şema i2i kılavuzundan: CancelEArsivInvoiceContent = FATURA_UUID, FATURA_ID,
+     * IPTAL_TARIHI, TOPLAM_TUTAR (30.11.2026 canlıda doğrulandı; bkz. docs/ornekholding.md).
+     *
+     * @return array ['success', 'message']
+     */
+    public function earsivIptal(string $ettn, string $faturaNo, float $toplamTutar, ?string $iptalTarihi = null): array
+    {
+        if (!$this->hazirMi()) {
+            return ['success' => false, 'message' => $this->hata];
+        }
+        if (!$this->earsivVarMi()) {
+            return ['success' => false, 'message' => 'Entegrasyon ayarlarında EArsiv endpoint tanımlı değil.'];
+        }
+        $ettn = trim($ettn);
+        if ($ettn === '') {
+            return ['success' => false, 'message' => 'ETTN boş; iptal edilemez.'];
+        }
+
+        $h      = fn($s) => htmlspecialchars((string)$s, ENT_XML1, 'UTF-8');
+        $tarih  = $iptalTarihi ?: date('Y-m-d');
+        $tutar  = number_format($toplamTutar, 2, '.', '');
+        $icerik = '<CancelEArsivInvoiceContent>'
+                . '<FATURA_UUID>' . $h($ettn) . '</FATURA_UUID>'
+                . ($faturaNo !== '' ? '<FATURA_ID>' . $h($faturaNo) . '</FATURA_ID>' : '')
+                . '<IPTAL_TARIHI>' . $h($tarih) . '</IPTAL_TARIHI>'
+                . '<TOPLAM_TUTAR>' . $tutar . '</TOPLAM_TUTAR>'
+                . '</CancelEArsivInvoiceContent>';
+
+        $r = $this->oturumluCagri(fn($sid) => $this->soapSonuc(
+            $this->endpoint('EArsiv'),
+            'CancelEArchiveInvoiceRequest',
+            $this->requestHeaderXml($sid) . $icerik,
+            'earsiv_iptal',
+            ['ettn' => $ettn, 'fatura_no' => $faturaNo, 'tarih' => $tarih, 'tutar' => $tutar, 'test' => $this->testMi()],
+            self::NS_WSDL_ARCHIVE
+        ));
+
+        if (!$r['success']) {
+            return ['success' => false, 'message' => $r['message']];
+        }
+        // Başarı REQUEST_RETURN/RETURN_CODE = 0; kod yoksa ERROR_TYPE gelmediği için başarılı sayılır
+        $kod = !empty($r['dom']) ? $this->ilkElement($r['dom'], 'RETURN_CODE') : null;
+        if ($kod && trim($kod->textContent) !== '0') {
+            return ['success' => false, 'message' => 'Örnek Holding iptali kabul etmedi (RETURN_CODE ' . trim($kod->textContent) . ').'];
+        }
+        return ['success' => true, 'message' => ''];
+    }
+
     // ================================================================
     // E-Fatura
     // ================================================================

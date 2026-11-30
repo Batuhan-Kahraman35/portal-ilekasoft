@@ -72,6 +72,16 @@ Kısaca: `WebsiteURI`, `PaymentMeans` (kod 1 ise `InstructionNote` dolu),
 `Delivery/CarrierParty` (PartyIdentification VKN/TCKN + PartyName + PostalAddress) ve
 `Despatch/ActualDespatchDate`.
 
+## e-Arşiv iptali (CancelEArchiveInvoice)
+
+- `OrnekHoldingApi::earsivIptal($ettn, $faturaNo, $tutar, $tarih)`. Geri alınamaz.
+- İstek: `REQUEST_HEADER` + `CancelEArsivInvoiceContent` (`FATURA_UUID, FATURA_ID, IPTAL_TARIHI, TOPLAM_TUTAR`).
+  Yapı i2i kılavuzundan alındı; **30.11.2026'da canlıda doğrulandı** (4 e-Arşiv fatura hatasız iptal edildi,
+  `IPTAL_TARIHI` = `Y-m-d`, `TOPLAM_TUTAR` iki ondalık).
+- İptal sonrası `GetEArchiveInvoiceList` / `GetEArchiveInvoiceStatus` belgeyi `IPTAL` gösterir; senkron
+  `Faturalar_IptalDurumu = 1` yazar.
+- e-Fatura için karşılığı yok (`CancelDraftInvoice` yalnız taslak siler).
+
 ## Bilinen hata mesajları
 
 | Mesaj | Anlam |

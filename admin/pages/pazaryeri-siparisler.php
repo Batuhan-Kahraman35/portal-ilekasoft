@@ -124,6 +124,8 @@ function tarihGecerli($t)
  *   hata         → hatalı ya da sonucu belirsiz kesim
  *   bildirilmedi → bildirim destekleyen pazaryerinde kesinleşmiş fatura var, pazaryerine bildirilmemiş
  *                  (liste satırındaki bildirim_durum 'hayir' / 'bilinmiyor' ile aynı kapsam)
+ *   iade_aktif   → tamamen iade edilmiş (onaylı) siparişte iptal edilmemiş fatura duruyor
+ *                  (e-Arşiv iptal edilebilir, e-Fatura için alıcının iade faturası gerekir)
  */
 function faturaFiltreSql($tur)
 {
@@ -158,8 +160,17 @@ function faturaFiltreSql($tur)
                      AND NOT (ISJSON(s.PazaryeriSiparisleri_HamVeri) = 1
                               AND NULLIF(JSON_VALUE(s.PazaryeriSiparisleri_HamVeri, '$.invoiceLink'), '') IS NOT NULL)
                      AND ISNULL(" . FaturaKesim::iadeDurumSql('s') . ", '') <> 'tam')";
+        case 'iade_aktif':
+            return "(" . sprintf($faturaVar, "fa.Faturalar_Durum = 1 AND fa.Faturalar_IptalDurumu = 0 AND fa.Faturalar_Yon = 'GIDEN'") . "
+                     AND " . FaturaKesim::iadeDurumSql('s') . " = 'tam')";
     }
     return '';
+}
+
+/** Kurumsal fatura isteyen sipariş: vergi no 10 ya da 11 hane (alias verilir) */
+function kurumsalSql($a)
+{
+    return "LEN(LTRIM(RTRIM(ISNULL($a.PazaryeriSiparisleri_VergiNo, '')))) IN (10, 11)";
 }
 
 /**
@@ -196,6 +207,11 @@ function siparisKosulu(array $girdi, $kisitFirmaId, $durumDahil = true, $faturaD
     $faturaSql = faturaFiltreSql(trim($girdi['fatura'] ?? ''));
     if ($faturaDahil && $faturaSql !== '') {
         $kosul .= " AND $faturaSql ";
+    }
+    // Alıcı tipi: vergi no 10 (VKN) / 11 (şahıs şirketi) hane → kurumsal (FaturaKesim::pazaryeriBelge ile aynı kural)
+    $aliciTipi = trim($girdi['alici_tipi'] ?? '');
+    if ($aliciTipi === 'kurumsal' || $aliciTipi === 'bireysel') {
+        $kosul .= " AND " . ($aliciTipi === 'bireysel' ? 'NOT ' : '') . "(" . kurumsalSql('s') . ") ";
     }
 
     if (($bas = tarihGecerli($girdi['bas_tarih'] ?? '')) !== '') {
@@ -299,24 +315,27 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 // SUM içinde EXISTS kullanılamaz: bayraklar alt sorguda hesaplanıp dışarıda toplanır
                 $satirlar = $db->fetchAll("
                     SELECT x.kod, COUNT(*) AS adet, SUM(x.tutar) AS tutar,
-                           SUM(x.faturasiz) AS faturasiz, SUM(x.bildirilmeyen) AS bildirilmeyen
+                           SUM(x.faturasiz) AS faturasiz, SUM(x.bildirilmeyen) AS bildirilmeyen,
+                           SUM(x.iade_aktif) AS iade_aktif
                     FROM (
                         SELECT
                             ISNULL(s.PazaryeriSiparisleri_DurumKod, 'diger') AS kod,
                             ISNULL(s.PazaryeriSiparisleri_ToplamTutar, 0) AS tutar,
                             CASE WHEN " . faturaFiltreSql('yok') . " THEN 1 ELSE 0 END AS faturasiz,
-                            CASE WHEN " . faturaFiltreSql('bildirilmedi') . " THEN 1 ELSE 0 END AS bildirilmeyen
+                            CASE WHEN " . faturaFiltreSql('bildirilmedi') . " THEN 1 ELSE 0 END AS bildirilmeyen,
+                            CASE WHEN " . faturaFiltreSql('iade_aktif') . " THEN 1 ELSE 0 END AS iade_aktif
                         FROM dbo.PazaryeriSiparisleri s
                         $kosul
                     ) x
                     GROUP BY x.kod
                 ", $params);
 
-                $ozet = ['toplam' => 0, 'ciro' => 0.0, 'faturasiz' => 0, 'bildirilmeyen' => 0, 'durumlar' => []];
+                $ozet = ['toplam' => 0, 'ciro' => 0.0, 'faturasiz' => 0, 'bildirilmeyen' => 0, 'iade_aktif' => 0, 'durumlar' => []];
                 foreach ($satirlar as $r) {
                     $ozet['toplam']        += (int)$r['adet'];
                     $ozet['faturasiz']     += (int)$r['faturasiz'];
                     $ozet['bildirilmeyen'] += (int)$r['bildirilmeyen'];
+                    $ozet['iade_aktif']    += (int)$r['iade_aktif'];
                     if (!in_array($r['kod'], ['iptal', 'iade'], true)) {
                         $ozet['ciro'] += (float)$r['tutar'];
                     }
@@ -372,6 +391,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         s.PazaryeriSiparisleri_ToplamTutar,
                         s.PazaryeriSiparisleri_ParaBirimi,
                         s.PazaryeriSiparisleri_MusteriAdi,
+                        LEN(LTRIM(RTRIM(ISNULL(s.PazaryeriSiparisleri_VergiNo, '')))) AS VergiNoUzunluk,
                         s.PazaryeriSiparisleri_Il,
                         s.PazaryeriSiparisleri_Ilce,
                         s.PazaryeriSiparisleri_KargoFirmasi,
@@ -452,6 +472,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $r['fatura_kesinlesmis'] = $kesin;
                     $tamIade = $r['IadeDurum'] === 'tam';
                     $r['fatura_kesilebilir'] = !$kesin && $r['PazaryeriSiparisleri_DurumKod'] !== 'iptal' && !$tamIade;
+                    // Tam iade + aktif fatura: e-Arşiv iptal edilebilir (uygun), e-Fatura edilemez (efatura)
+                    $r['fatura_iptal'] = ($tamIade && $kesin)
+                        ? ($r['Faturalar_Tur'] === 'EARSIV' ? 'uygun' : 'efatura') : null;
+                    // kurumsal (VKN) | sahis (şahıs şirketi TCKN) | bireysel
+                    $vknUz = (int)$r['VergiNoUzunluk'];
+                    $r['alici_tipi'] = $vknUz === 10 ? 'kurumsal' : ($vknUz === 11 ? 'sahis' : 'bireysel');
+                    unset($r['VergiNoUzunluk']);
 
                     // Pazaryerine fatura bildirimi:
                     //   evet       → portal bildirdi ya da pazaryeri kaydında fatura linki var
@@ -715,7 +742,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                 $id = (int)($_POST['id'] ?? 0);
                 $siparis = $db->fetchOne("
-                    SELECT PazaryeriSiparisleri_id, PazaryeriSiparisleri_EntegrasyonKanallari_id
+                    SELECT PazaryeriSiparisleri_id, PazaryeriSiparisleri_EntegrasyonKanallari_id, PazaryeriSiparisleri_VergiNo
                     FROM dbo.PazaryeriSiparisleri
                     WHERE PazaryeriSiparisleri_id = ? AND PazaryeriSiparisleri_Durum = 1
                 ", [$id]);
@@ -724,10 +751,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     exit;
                 }
 
+                // Toplu kesin kesim: veri/çift fatura/kurumsal nedeniyle kesilemeyen sipariş atlanır (atlandi),
+                // gönderim/numara hatası istemcide işlemi durdurur
+                $toplu      = ($_POST['toplu'] ?? '0') === '1';
+                $topluKesin = $toplu && ($_POST['taslak'] ?? '1') === '0';
+                if ($topluKesin && ($_POST['kurumsal_dahil'] ?? '0') !== '1'
+                    && in_array(strlen(trim((string)$siparis['PazaryeriSiparisleri_VergiNo'])), [10, 11], true)) {
+                    echo json_encode(['success' => false, 'atlandi' => true,
+                        'message' => 'Kurumsal fatura isteniyor; toplu kesimde hariç tutuldu.'], $jsonBayrak);
+                    exit;
+                }
+
                 $fk = new FaturaKesim((int)$user['kullanici_id'], $db);
                 $b  = $fk->pazaryeriBelge($id);
                 if (!$b['success']) {
-                    echo json_encode(['success' => false, 'message' => $b['message']], $jsonBayrak);
+                    echo json_encode(['success' => false, 'atlandi' => $toplu, 'message' => $b['message']], $jsonBayrak);
                     exit;
                 }
                 $belge   = $b['belge'];
@@ -779,13 +817,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                 $taslak  = ($_POST['taslak'] ?? '1') !== '0';
                 $tekrar  = ($_POST['belirsiz_tekrar'] ?? '0') === '1';
-                // Toplu işlem yalnız taslak yükler (karar: kesin kesim tek tek, önizlemeyle yapılır)
-                if (($_POST['toplu'] ?? '0') === '1') {
-                    $taslak = true;
+                // Toplu işlemde aynı ETTN ile tekrar ve olası çift fatura onayı yoktur (tek tek, önizlemeyle yapılır)
+                if ($toplu) {
                     $tekrar = false;
                 }
-                $ciftOnay = ($_POST['cift_onay'] ?? '0') === '1' && ($_POST['toplu'] ?? '0') !== '1';
+                $ciftOnay = ($_POST['cift_onay'] ?? '0') === '1' && !$toplu;
                 $sonuc   = $fk->kes($belge, $tbKanalId, $taslak, $tekrar, $ciftOnay);
+                // Toplu kesinde çift fatura şüphesi (kesin / olası / iade) siparişi atlatır; kontrol hatası durdurur
+                if ($topluKesin && empty($sonuc['success'])
+                    && in_array($sonuc['cift']['durum'] ?? '', ['kesin', 'olasi', 'iade'], true)) {
+                    $sonuc['atlandi'] = true;
+                }
                 // Kesin kesimden sonra fatura linki pazaryerine bildirilir (hatası kesimi bozmaz)
                 if (!empty($sonuc['success']) && !$taslak && empty($sonuc['test'])) {
                     try {
@@ -835,6 +877,63 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
                 echo json_encode(['success' => true, 'basarili' => $basarili, 'toplam' => count($ids),
                                   'sonuclar' => $sonuclar], $jsonBayrak);
+                exit;
+
+            // ---------------------------------------------------------
+            // İade edilen siparişin e-Arşiv faturasını iptal et (Örnek Holding, geri alınamaz).
+            // Uygunluk sunucuda yeniden kontrol edilir (FaturaKesim::iptalUygunluk); toplu iptal
+            // istemcide bu aksiyonun sırayla çağrılmasıdır.
+            case 'faturaIptal':
+                if (!$pagePermissions['can_edit']) {
+                    echo json_encode(['success' => false, 'message' => 'Fatura iptali için düzenleme yetkisi gerekir.'], $jsonBayrak);
+                    exit;
+                }
+                set_time_limit(120);
+                $id = (int)($_POST['id'] ?? 0);
+                $siparis = $db->fetchOne("
+                    SELECT PazaryeriSiparisleri_id, PazaryeriSiparisleri_EntegrasyonKanallari_id
+                    FROM dbo.PazaryeriSiparisleri
+                    WHERE PazaryeriSiparisleri_id = ? AND PazaryeriSiparisleri_Durum = 1
+                ", [$id]);
+                if (!$siparis || !siparisKapsamda($siparis, $kisitFirmaId)) {
+                    echo json_encode(['success' => false, 'message' => 'Sipariş bulunamadı.'], $jsonBayrak);
+                    exit;
+                }
+                $sonuc = (new FaturaKesim((int)$user['kullanici_id'], $db))->iptal($id);
+                // Uygun olmayan sipariş (e-Fatura, kısmi iade, zaten iptal) toplu iptalde atlanır
+                $sonuc['atlandi'] = empty($sonuc['success'])
+                    && in_array($sonuc['kod'] ?? '', ['fatura_yok', 'iptal', 'efatura', 'numarasiz', 'kismi', 'iade_yok'], true);
+                echo json_encode($sonuc, $jsonBayrak);
+                exit;
+
+            // ---------------------------------------------------------
+            // Toplu iptal adayları: seçili filtre kapsamında, tam iadesi onaylı ve aktif
+            // e-Arşiv faturası olan siparişler (en fazla 50; fatura filtresi yok sayılır)
+            case 'iptalAdaylari':
+                if (!$pagePermissions['can_edit']) {
+                    echo json_encode(['success' => false, 'message' => 'Fatura iptali için düzenleme yetkisi gerekir.'], $jsonBayrak);
+                    exit;
+                }
+                [$kosul, $params] = siparisKosulu(array_merge($_POST, ['fatura' => 'iade_aktif']), $kisitFirmaId);
+                $adaylar = $db->fetchAll("
+                    SELECT TOP 50 s.PazaryeriSiparisleri_id AS id,
+                           ISNULL(s.PazaryeriSiparisleri_SiparisNo, s.PazaryeriSiparisleri_DisId) AS no,
+                           s.PazaryeriSiparisleri_MusteriAdi AS musteri, p.Pazaryerleri_Ad AS pazaryeri,
+                           fa.Faturalar_FaturaNo AS fatura_no, fa.Faturalar_OdenecekTutar AS tutar,
+                           ISNULL(fa.Faturalar_ParaBirimi, 'TRY') AS para
+                    FROM dbo.PazaryeriSiparisleri s
+                    INNER JOIN dbo.Faturalar fa ON fa.Faturalar_id = s.PazaryeriSiparisleri_Faturalar_id
+                    LEFT JOIN dbo.tanim_Pazaryerleri p ON p.Pazaryerleri_id = s.PazaryeriSiparisleri_Pazaryerleri_id
+                    $kosul AND fa.Faturalar_Tur = 'EARSIV'
+                    ORDER BY s.PazaryeriSiparisleri_SiparisTarihi, s.PazaryeriSiparisleri_id
+                ", $params);
+                $efatura = $db->fetchOne("
+                    SELECT COUNT(*) AS adet FROM dbo.PazaryeriSiparisleri s
+                    INNER JOIN dbo.Faturalar fa ON fa.Faturalar_id = s.PazaryeriSiparisleri_Faturalar_id
+                    $kosul AND fa.Faturalar_Tur <> 'EARSIV'
+                ", $params);
+                echo json_encode(['success' => true, 'data' => $adaylar,
+                                  'efatura' => (int)($efatura['adet'] ?? 0)], $jsonBayrak);
                 exit;
 
             // ---------------------------------------------------------
@@ -1022,6 +1121,15 @@ $duzenleyebilir = !empty($pagePermissions['can_edit']);
                                             <option value="kesildi">Kesildi</option>
                                             <option value="hata">Hatalı / sonucu belirsiz</option>
                                             <option value="bildirilmedi">Pazaryerine bildirilmeyen</option>
+                                            <option value="iade_aktif">İade edildi, faturası aktif</option>
+                                        </select>
+                                    </div>
+                                    <div class="col-md-2">
+                                        <label class="form-label small mb-1">Alıcı tipi</label>
+                                        <select class="form-select form-select-sm" id="fAliciTipi">
+                                            <option value="">Tümü</option>
+                                            <option value="bireysel">Bireysel</option>
+                                            <option value="kurumsal">Kurumsal (vergi no var)</option>
                                         </select>
                                     </div>
                                     <div class="col-md-2">
@@ -1032,7 +1140,7 @@ $duzenleyebilir = !empty($pagePermissions['can_edit']);
                                         <label class="form-label small mb-1">Bitiş</label>
                                         <input type="date" class="form-control form-control-sm" id="fBit">
                                     </div>
-                                    <div class="col-md-6 d-flex gap-2 justify-content-end">
+                                    <div class="col-md-4 d-flex gap-2 justify-content-end">
                                         <button class="btn btn-sm btn-primary" id="btnFiltrele"><i class="bi bi-search"></i> Filtrele</button>
                                         <button class="btn btn-sm btn-outline-secondary" id="btnTemizle"><i class="bi bi-x-circle"></i> Temizle</button>
                                     </div>
@@ -1046,13 +1154,17 @@ $duzenleyebilir = !empty($pagePermissions['can_edit']);
                         <div class="card-header d-flex align-items-center">
                             <h3 class="card-title flex-grow-1 mb-0">Sipariş Listesi</h3>
                             <?php if ($duzenleyebilir): ?>
-                            <button class="btn btn-sm btn-outline-success me-2" id="btnTopluTaslak" disabled
-                                    title="Seçilen siparişler için Örnek Holding'ye taslak yüklenir (GİB'e gitmez)">
-                                <i class="bi bi-files me-1"></i> Seçilenlere taslak yükle (<span id="seciliSayi">0</span>)
+                            <button class="btn btn-sm btn-outline-success me-2" id="btnTopluFatura" disabled
+                                    title="Önce seçilenlere taslak yüklenir (GİB'e gitmez); ardından aynı pencereden başarılı olanlar kesin kesilir">
+                                <i class="bi bi-receipt me-1"></i> Fatura taslak yükle ve kes (<span id="seciliSayi">0</span>)
                             </button>
                             <button class="btn btn-sm btn-outline-warning me-2" id="btnTopluBildir" disabled
                                     title="Seçilen siparişlerin kesinleşmiş faturalarının linki pazaryerine gönderilir">
                                 <i class="bi bi-send me-1"></i> Seçilenleri bildir (<span class="secili-sayi">0</span>)
+                            </button>
+                            <button class="btn btn-sm btn-outline-danger me-2" id="btnTopluIptal"
+                                    title="Filtre kapsamında tamamen iade edilmiş siparişlerin aktif e-Arşiv faturaları iptal edilir (en fazla 50)">
+                                <i class="bi bi-x-octagon me-1"></i> İade faturalarını iptal et
                             </button>
                             <?php endif; ?>
                             <?php if ($duzenleyebilir): ?>
@@ -1170,6 +1282,10 @@ $duzenleyebilir = !empty($pagePermissions['can_edit']);
                 </div>
                 <div class="modal-footer">
                     <button type="button" class="btn btn-outline-danger" id="btnTopluDurdur">Durdur</button>
+                    <button type="button" class="btn btn-danger d-none" id="btnTopluKesinAdim"
+                            title="Taslağı başarılı olan siparişler kesin kesilir (GİB'e gider, geri alınamaz)">
+                        <i class="bi bi-send-check me-1"></i> Kesin kes (<span id="topluKesinSayi">0</span>)
+                    </button>
                     <button type="button" class="btn btn-secondary" id="btnTopluKapat" data-bs-dismiss="modal" disabled>Kapat</button>
                 </div>
             </div>
@@ -1262,7 +1378,7 @@ $duzenleyebilir = !empty($pagePermissions['can_edit']);
 
         // custom.js tüm .form-select kutularına "Seçiniz..." yer tutuculu Select2 kurar;
         // kendi etiketleriyle yeniden kurulur.
-        [['#fFirma', 'Tüm firmalar'], ['#fPazaryeri', 'Tümü'], ['#fKanal', 'Tümü'], ['#fDurum', 'Tümü'], ['#fFatura', 'Tümü']]
+        [['#fFirma', 'Tüm firmalar'], ['#fPazaryeri', 'Tümü'], ['#fKanal', 'Tümü'], ['#fDurum', 'Tümü'], ['#fFatura', 'Tümü'], ['#fAliciTipi', 'Tümü']]
             .forEach(([sec, etiket]) => {
                 const $s = $(sec);
                 if ($s.hasClass('select2-hidden-accessible')) { $s.select2('destroy'); }
@@ -1317,7 +1433,8 @@ $duzenleyebilir = !empty($pagePermissions['can_edit']);
                 kanal:        $('#fKanal').val() || '',
                 durum:        $('#fDurum').val() || '',
                 fatura:       $('#fFatura').val() || '',
-                ara:          $('#fAra').val(),
+                alici_tipi:   $('#fAliciTipi').val() || '',
+                ara:         $('#fAra').val(),
                 bas_tarih:    $('#fBas').val(),
                 bit_tarih:    $('#fBit').val()
             };
@@ -1369,6 +1486,8 @@ $duzenleyebilir = !empty($pagePermissions['can_edit']);
                     'İptal ve iade hariç, geçerli (kesinleşmiş ya da taslak) faturası olmayan siparişler');
                 html += infoKutu('fatura:bildirilmedi', 'text-bg-danger', 'bi-bell-slash', 'Bildirilmeyen', d.bildirilmeyen, '',
                     'Fatura bildirimini destekleyen pazaryerlerinde kesinleşmiş faturası olup pazaryerine bildirilmemiş siparişler');
+                html += infoKutu('fatura:iade_aktif', 'text-bg-warning', 'bi-arrow-counterclockwise', 'İade, fatura aktif', d.iade_aktif, '',
+                    'Tamamen iade edilmiş (pazaryerinde onaylı) ama faturası iptal edilmemiş siparişler. e-Arşiv iptal edilebilir; e-Fatura için alıcının iade faturası gerekir');
                 $('#ibAlan').html(html);
                 infoSeciliIsaretle();
             }, 'json');
@@ -1538,7 +1657,10 @@ $duzenleyebilir = !empty($pagePermissions['can_edit']);
                 // Tam iade edilen siparişte iptal edilmemiş fatura duruyorsa iptal / iade faturası gerekir
                 if (r.IadeDurum === 'tam' && r.PazaryeriSiparisleri_Faturalar_id && r.Faturalar_Durum !== null
                     && String(r.Faturalar_IptalDurumu) !== '1') {
-                    t = 'Sipariş iade edildi; fatura (' + (no || '-') + ') aktif. İadenin muhasebe kaydı (fatura iptali / iade belgesi) kontrol edilmeli';
+                    t = 'Sipariş iade edildi; fatura (' + (no || '-') + ') aktif. '
+                      + (r.fatura_iptal === 'uygun' ? 'e-Arşiv fatura işlemlerden iptal edilebilir'
+                          : (r.fatura_iptal === 'efatura' ? 'e-Fatura iptal edilemez; alıcının iade faturası düzenlemesi gerekir'
+                              : 'İadenin muhasebe kaydı (fatura iptali / iade belgesi) kontrol edilmeli'));
                 }
                 iade = '<span class="badge ' + ih[0] + ' durum-rozet" title="' + kacis(t) + '">' + ih[1] + '</span>';
             }
@@ -1550,7 +1672,7 @@ $duzenleyebilir = !empty($pagePermissions['can_edit']);
         const seciliSiparisler = new Map();
         function seciliGuncelle() {
             $('#seciliSayi, .secili-sayi').text(seciliSiparisler.size);
-            $('#btnTopluTaslak, #btnTopluBildir').prop('disabled', seciliSiparisler.size === 0);
+            $('#btnTopluFatura, #btnTopluBildir').prop('disabled', seciliSiparisler.size === 0);
             const $sayfa = $('#tblSiparisler .chk-siparis');
             $('.chk-tumu').prop('checked', $sayfa.length > 0 && $sayfa.filter(':checked').length === $sayfa.length);
         }
@@ -1610,7 +1732,12 @@ $duzenleyebilir = !empty($pagePermissions['can_edit']);
                     data: 'PazaryeriSiparisleri_MusteriAdi',
                     render: (d, t, r) => {
                         let html = kacis(d || '-');
-                        const yer = [r.PazaryeriSiparisleri_Ilce, r.PazaryeriSiparisleri_Il].filter(Boolean).join(' / ');
+                        if (r.alici_tipi === 'kurumsal') {
+                            html += ' <span class="badge text-bg-warning" title="Vergi kimlik numarası (VKN) ile kurumsal fatura isteniyor">Kurumsal</span>';
+                        } else if (r.alici_tipi === 'sahis') {
+                            html += ' <span class="badge text-bg-warning" title="Şahıs şirketi: vergi no olarak TCKN verilmiş, firma adına fatura isteniyor">Kurumsal · şahıs</span>';
+                        }
+                        const yer =[r.PazaryeriSiparisleri_Ilce, r.PazaryeriSiparisleri_Il].filter(Boolean).join(' / ');
                         if (yer) html += '<br><small class="text-muted">' + kacis(yer) + '</small>';
                         return html;
                     }
@@ -1661,6 +1788,10 @@ $duzenleyebilir = !empty($pagePermissions['can_edit']);
                             html += '<button class="btn btn-sm btn-outline-success btn-fatura" data-id="' + d
                                   + '" title="Fatura kes"><i class="bi bi-receipt"></i></button> ';
                         }
+                        if (DUZENLEYEBILIR && r.fatura_iptal === 'uygun') {
+                            html += '<button class="btn btn-sm btn-outline-danger btn-iptal" data-id="' + d
+                                  + '" title="İade: e-Arşiv faturayı iptal et"><i class="bi bi-x-octagon"></i></button> ';
+                        }
                         if (DUZENLEYEBILIR && yet.kargoEtiketi) {
                             html += '<button class="btn btn-sm btn-outline-secondary btn-etiket" data-id="' + d
                                   + '" title="Kargo etiketi"><i class="bi bi-upc-scan"></i></button> ';
@@ -1700,7 +1831,7 @@ $duzenleyebilir = !empty($pagePermissions['can_edit']);
         // ---------------------------------------------------------------
         $('#fFirma, #fPazaryeri').on('change', () => kanallariDoldur(true));
         $('#fKanal').on('change', function () { senkronButonu(); yenileHepsi(); });
-        $('#fDurum, #fFatura, #fBas, #fBit').on('change', yenileHepsi);
+        $('#fDurum, #fFatura, #fAliciTipi, #fBas, #fBit').on('change', yenileHepsi);
         $('#btnFiltrele').on('click', yenileHepsi);
 
         let aramaZaman = null;
@@ -1713,7 +1844,7 @@ $duzenleyebilir = !empty($pagePermissions['can_edit']);
             $('#fAra').val('');
             varsayilanTarihler();
             if ($('#fFirma option[value=""]').length) { $('#fFirma').val('').trigger('change.select2'); }
-            $('#fPazaryeri, #fDurum, #fFatura').val('').trigger('change.select2');
+            $('#fPazaryeri, #fDurum, #fFatura, #fAliciTipi').val('').trigger('change.select2');
             kanallariDoldur(true);
             showToast('Filtreler temizlendi', 'info');
         });
@@ -2188,13 +2319,16 @@ $duzenleyebilir = !empty($pagePermissions['can_edit']);
         $('#tblSiparisler').on('click', '.btn-fatura', function () { faturaYukle($(this).data('id')); });
 
         // ---------------------------------------------------------------
-        // Toplu taslak: siparişler sırayla faturaKes (toplu=1 → sunucu yalnız taslak yükler)
+        // Toplu taslak / kesin: siparişler sırayla faturaKes (toplu=1; tekrar ve çift fatura onayı yok)
         $('#tblSiparisler').on('change', '.chk-siparis', function () {
             const id = String($(this).data('id'));
             const r = tablo.row($(this).closest('tr')).data() || {};
             if (this.checked) {
                 seciliSiparisler.set(id, { no: r.PazaryeriSiparisleri_SiparisNo || r.PazaryeriSiparisleri_DisId,
-                                           musteri: r.PazaryeriSiparisleri_MusteriAdi || '', pazaryeri: r.Pazaryerleri_Ad || '' });
+                                           musteri: r.PazaryeriSiparisleri_MusteriAdi || '', pazaryeri: r.Pazaryerleri_Ad || '',
+                                           tutar: Number(r.PazaryeriSiparisleri_ToplamTutar || 0),
+                                           para: r.PazaryeriSiparisleri_ParaBirimi || 'TRY',
+                                           kurumsal: r.alici_tipi === 'kurumsal' || r.alici_tipi === 'sahis' });
             } else {
                 seciliSiparisler.delete(id);
             }
@@ -2212,16 +2346,66 @@ $duzenleyebilir = !empty($pagePermissions['can_edit']);
         let topluDurdur = false;
         $('#btnTopluDurdur').on('click', function () { topluDurdur = true; $(this).prop('disabled', true).text('Durduruluyor...'); });
 
-        $('#btnTopluTaslak').on('click', function () {
-            const liste = Array.from(seciliSiparisler.entries());
-            if (!liste.length) return;
+        const tutarOzeti = (liste) => {
+            const tutarlar = {};
+            liste.forEach(([, s]) => { tutarlar[s.para] = (tutarlar[s.para] || 0) + s.tutar; });
+            return Object.entries(tutarlar).map(([p, t]) => paraFormat(t, p)).join(' + ');
+        };
+
+        // Toplu fatura iki adımda, aynı pencerede:
+        //   1) taslak yükleme (ön kontrol: alıcı, mükellef, KDV/kalem) — kurumsal tercihi burada seçilir
+        //   2) "Kesin kes" ile yalnız taslağı başarılı olanlar kesin kesilir (yeni ETTN + sıradaki numara;
+        //      Örnek Holding API'si taslağı kesinleştirmez, taslak Örnek Holding'de taslak olarak kalır)
+        let topluKesinBekleyen = [], topluKurumsalDahil = false;
+
+        $('#btnTopluFatura').on('click', function () {
+            const tum = Array.from(seciliSiparisler.entries());
+            if (!tum.length) return;
+            const kurumsalAdet = tum.filter(([, s]) => s.kurumsal).length;
             Swal.fire({
                 icon: 'question',
-                title: liste.length + ' sipariş için taslak yüklensin mi?',
-                html: 'Her sipariş için mükellef sorgusu yapılıp e-Fatura ya da e-Arşiv <b>taslağı</b> Örnek Holding\'ye yüklenir.<br>'
-                    + '<span class="small text-muted">Taslaklar GİB\'e gitmez ve numara tüketmez; kesinleştirme Örnek Holding portalından ya da tek tek yapılır.</span>',
-                showCancelButton: true, confirmButtonText: 'Taslak yükle', cancelButtonText: 'Vazgeç', confirmButtonColor: '#198754'
-            }).then(c => { if (c.isConfirmed) topluCalistir(liste, 'taslak'); });
+                title: tum.length + ' sipariş için fatura taslağı yüklensin mi?',
+                html: 'Toplam tutar: <b>' + tutarOzeti(tum) + '</b><br>'
+                    + (kurumsalAdet
+                        ? '<div class="form-check form-switch d-inline-flex align-items-center gap-2 my-2">'
+                          + '<input class="form-check-input" type="checkbox" role="switch" id="swKurumsalDahil" value="1">'
+                          + '<label class="form-check-label" for="swKurumsalDahil">Kurumsal siparişleri de dahil et (' + kurumsalAdet + ' adet)</label></div><br>'
+                        : '')
+                    + '<span class="small text-muted">Önce taslaklar yüklenir (GİB\'e gitmez, numara tüketmez). '
+                    + 'Bitince aynı pencereden "Kesin kes" ile taslağı başarılı olanlar kesilir.</span>',
+                showCancelButton: true, confirmButtonText: 'Taslak yükle', cancelButtonText: 'Vazgeç', confirmButtonColor: '#198754',
+                // false dönerse Swal onayı engeller; nesne döndürülür
+                preConfirm: () => ({ dahil: $('#swKurumsalDahil').is(':checked') })
+            }).then(c => {
+                if (!c.isConfirmed) return;
+                topluKurumsalDahil = !!(c.value && c.value.dahil);
+                topluCalistir(tum, 'taslak', {
+                    kurumsalHaric: !topluKurumsalDahil,
+                    bitince: (basarililar) => {
+                        topluKesinBekleyen = basarililar;
+                        $('#topluKesinSayi').text(basarililar.length);
+                        $('#btnTopluKesinAdim').toggleClass('d-none', basarililar.length === 0).prop('disabled', false);
+                    }
+                });
+            });
+        });
+
+        $('#btnTopluKesinAdim').on('click', function () {
+            const liste = topluKesinBekleyen;
+            if (!liste.length) return;
+            Swal.fire({
+                icon: 'error',
+                title: 'Son onay: ' + liste.length + ' fatura kesin kesilsin mi?',
+                html: 'Toplam tutar: <b>' + tutarOzeti(liste) + '</b><br>'
+                    + '<span class="small text-muted">Faturalar GİB\'e gider; geri alınamaz, yalnız iptal edilebilir. '
+                    + 'Çift fatura şüphesi olan siparişler atlanır; gönderim hatasında işlem durur.</span>',
+                showCancelButton: true, confirmButtonText: 'Kesin kes', cancelButtonText: 'Vazgeç',
+                confirmButtonColor: '#dc3545', focusCancel: true
+            }).then(c => {
+                if (!c.isConfirmed) return;
+                topluKesinBekleyen = [];
+                topluCalistir(liste, 'kesin', { kurumsalDahil: topluKurumsalDahil, satirlariKoru: true });
+            });
         });
 
         $('#btnTopluBildir').on('click', function () {
@@ -2236,21 +2420,97 @@ $duzenleyebilir = !empty($pagePermissions['can_edit']);
             }).then(c => { if (c.isConfirmed) topluCalistir(liste, 'bildir'); });
         });
 
-        // tip: 'taslak' → faturaKes (toplu=1, sunucu yalnız taslak yükler) | 'bildir' → faturaBildir
-        function topluCalistir(liste, tip) {
+        // İade edilen siparişin e-Arşiv faturası iptali (Örnek Holding; geri alınamaz)
+        $('#tblSiparisler').on('click', '.btn-iptal', function () {
+            const id = $(this).data('id');
+            const r = tablo.row($(this).closest('tr')).data() || {};
+            Swal.fire({
+                icon: 'warning',
+                title: 'e-Arşiv fatura iptal edilsin mi?',
+                html: kacis((r.Pazaryerleri_Ad || '') + ' · ' + (r.PazaryeriSiparisleri_SiparisNo || ''))
+                    + '<br>Fatura: <b>' + kacis(r.Faturalar_FaturaNo || '-') + '</b>'
+                    + '<br><span class="small text-muted">Sipariş pazaryerinde tamamen iade edilmiş. İptal GİB\'e raporlanır; geri alınamaz.</span>',
+                showCancelButton: true, confirmButtonText: 'İptal et', cancelButtonText: 'Vazgeç',
+                confirmButtonColor: '#dc3545', focusCancel: true
+            }).then(c => {
+                if (!c.isConfirmed) return;
+                $.post('', { action: 'faturaIptal', id: id }, function (res) {
+                    if (res.success) {
+                        showToast(res.message || 'Fatura iptal edildi', 'success');
+                    } else {
+                        Swal.fire({ icon: 'error', title: 'İptal edilemedi', text: res.message || 'Hata' });
+                    }
+                    tablo.ajax.reload(null, false);
+                    loadStats();
+                }, 'json').fail(() => showToast('Sunucu hatası', 'error'));
+            });
+        });
+
+        $('#btnTopluIptal').on('click', function () {
+            const btn = $(this).prop('disabled', true);
+            $.post('', Object.assign(filtreVerisi(), { action: 'iptalAdaylari' }), function (res) {
+                if (!res.success) { showToast(res.message || 'Liste alınamadı', 'error'); return; }
+                const liste = (res.data || []).map(a => [String(a.id), {
+                    no: a.no, musteri: a.musteri || '', pazaryeri: a.pazaryeri || '',
+                    tutar: Number(a.tutar || 0), para: a.para || 'TRY', fatura: a.fatura_no || ''
+                }]);
+                const efaturaNot = res.efatura
+                    ? '<br><span class="small text-warning">' + res.efatura + ' e-Fatura iptal edilemez (alıcının iade faturası gerekir); listede yok.</span>' : '';
+                if (!liste.length) {
+                    Swal.fire({ icon: 'info', title: 'İptal edilecek e-Arşiv fatura yok',
+                                html: 'Filtre kapsamında tamamen iade edilmiş ve faturası aktif e-Arşiv sipariş bulunamadı.' + efaturaNot });
+                    return;
+                }
+                Swal.fire({
+                    icon: 'error',
+                    title: liste.length + ' e-Arşiv fatura iptal edilsin mi?',
+                    html: 'Toplam tutar: <b>' + tutarOzeti(liste) + '</b><br>'
+                        + '<span class="small text-muted">Seçili filtre ve tarih aralığında pazaryerinde tamamen iade edilmiş siparişler '
+                        + '(en fazla 50, en eski önce). İptal GİB\'e raporlanır; geri alınamaz. Örnek Holding hatasında işlem durur.</span>'
+                        + efaturaNot,
+                    showCancelButton: true, confirmButtonText: 'İptal et', cancelButtonText: 'Vazgeç',
+                    confirmButtonColor: '#dc3545', focusCancel: true
+                }).then(c => { if (c.isConfirmed) topluCalistir(liste, 'iptal'); });
+            }, 'json').fail(() => showToast('Sunucu hatası', 'error')).always(() => btn.prop('disabled', false));
+        });
+
+        // tip: 'taslak' → faturaKes (toplu=1, taslak) | 'kesin' → faturaKes (toplu=1, kesin) | 'bildir' → faturaBildir
+        // Kesinde: atlandi (veri eksik / çift fatura şüphesi / kurumsal) → sıradaki; diğer hata → işlem durur
+        // Taslakta: taslak_atlandi (e-Fatura yer tutucu numara çakışması) → uyarıyla kesin listesine alınır
+        // sec: kurumsalHaric (taslakta kurumsalı istek atmadan hariç tut) · kurumsalDahil (kesinde sunucuya)
+        //      satirlariKoru (önceki adımın satırları kalır, yalnız listedekiler güncellenir) · bitince(basarililar)
+        function topluCalistir(liste, tip, sec = {}) {
             topluDurdur = false;
+            let durmaNedeni = '';
+            const basarililar = [];
             $('#topluBaslik').html(tip === 'bildir'
                 ? '<i class="bi bi-send"></i> Toplu Fatura Bildirimi'
-                : '<i class="bi bi-files"></i> Toplu Taslak Yükleme');
-            let basarili = 0, hatali = 0;
-            $('#topluSonuc').html(liste.map(([id, s]) => '<tr id="toplu' + id + '"><td>' + kacis(s.pazaryeri) + ' · <b>' + kacis(s.no)
-                + '</b></td><td>' + kacis(s.musteri) + '</td><td class="text-muted small">bekliyor</td></tr>').join(''));
+                : (tip === 'iptal'
+                    ? '<i class="bi bi-x-octagon"></i> Toplu Fatura İptali (iade)'
+                    : (tip === 'kesin'
+                        ? '<i class="bi bi-send-check"></i> Toplu Fatura: Kesin Kesim'
+                        : '<i class="bi bi-files"></i> Toplu Fatura: Taslak Yükleme')));
+            let basarili = 0, hatali = 0, atlanan = 0;
+            if (sec.satirlariKoru) {
+                // Kesin adımı: taslak sonucu satırın altında kalır, sonuç hücresi kesin sonucuyla değişir
+                liste.forEach(([id]) => {
+                    const $h = $('#toplu' + id + ' td:last');
+                    $h.find('.toplu-kesin').removeClass('toplu-kesin');
+                    $h.html('<div class="mb-1">' + $h.html() + '</div><span class="toplu-kesin text-muted small">bekliyor</span>');
+                });
+            } else {
+                $('#topluSonuc').html(liste.map(([id, s]) => '<tr id="toplu' + id + '"><td>' + kacis(s.pazaryeri) + ' · <b>' + kacis(s.no)
+                    + '</b></td><td>' + kacis(s.musteri) + '</td><td class="text-muted small"><span class="toplu-kesin">bekliyor</span></td></tr>').join(''));
+            }
+            $('#btnTopluKesinAdim').addClass('d-none');
+            $('#topluBar').addClass('progress-bar-animated');
             $('#btnTopluDurdur').prop('disabled', false).text('Durdur').removeClass('d-none');
             $('#btnTopluKapat').prop('disabled', true);
             const ilerleme = (i) => {
                 const yuzde = Math.round(i * 100 / liste.length);
                 $('#topluBar').css('width', yuzde + '%').text(yuzde + '%');
-                $('#topluOzet').text(i + ' / ' + liste.length + ' · ' + basarili + ' başarılı · ' + hatali + ' hatalı');
+                $('#topluOzet').text(i + ' / ' + liste.length + ' · ' + basarili + ' başarılı · ' + hatali + ' hatalı'
+                    + (atlanan ? ' · ' + atlanan + ' atlandı' : '') + (durmaNedeni ? ' · DURDU: ' + durmaNedeni : ''));
             };
             ilerleme(0);
             bootstrap.Modal.getOrCreateInstance(document.getElementById('topluModal')).show();
@@ -2262,33 +2522,82 @@ $duzenleyebilir = !empty($pagePermissions['can_edit']);
                 seciliSiparisler.clear();
                 tablo.ajax.reload(null, false);
                 loadStats();
-                showToast(basarili + (tip === 'bildir' ? ' fatura bildirildi' : ' taslak yüklendi') + (hatali ? ', ' + hatali + ' hatalı' : '')
-                    + (topluDurdur ? ' (durduruldu)' : ''), hatali ? 'warning' : 'success');
+                const islem = tip === 'bildir' ? ' fatura bildirildi'
+                    : (tip === 'iptal' ? ' fatura iptal edildi' : (tip === 'kesin' ? ' fatura kesildi' : ' taslak yüklendi'));
+                showToast(basarili + islem + (hatali ? ', ' + hatali + ' hatalı' : '') + (atlanan ? ', ' + atlanan + ' atlandı' : '')
+                    + (durmaNedeni ? ' (hata nedeniyle durdu)' : (topluDurdur ? ' (durduruldu)' : '')),
+                    hatali || durmaNedeni ? 'warning' : 'success');
+                if (sec.bitince) sec.bitince(basarililar);
+            };
+
+            // Kesin kesim / iptalde hata: kalan siparişler gönderilmez (numara sırası / Örnek Holding sorunu)
+            const kesinHata = (mesaj) => {
+                if (tip !== 'kesin' && tip !== 'iptal') return;
+                durmaNedeni = mesaj || 'Hata';
+                topluDurdur = true;
+                $('#topluSonuc .toplu-kesin').filter(function () { return $(this).text() === 'bekliyor'; })
+                    .text('gönderilmedi (işlem durdu)');
             };
 
             const sonraki = (i) => {
-                if (i >= liste.length || topluDurdur) { bitir(); return; }
-                const [id] = liste[i];
-                const $hucre = $('#toplu' + id + ' td:last');
+                if (i >= liste.length || topluDurdur) { ilerleme(i); bitir(); return; }
+                const [id, s] = liste[i];
+                const $hucre = $('#toplu' + id + ' .toplu-kesin');
+                if (tip === 'taslak' && sec.kurumsalHaric && s.kurumsal) {
+                    atlanan++;
+                    $hucre.html('<span class="badge text-bg-secondary">hariç</span> <small class="text-muted">Kurumsal fatura isteniyor</small>');
+                    ilerleme(i + 1);
+                    sonraki(i + 1);
+                    return;
+                }
                 $hucre.html('<span class="spinner-border spinner-border-sm"></span>');
                 const istek = tip === 'bildir'
                     ? { action: 'faturaBildir', id: id }
-                    : { action: 'faturaKes', id: id, toplu: '1', taslak: '1' };
+                    : (tip === 'iptal'
+                        ? { action: 'faturaIptal', id: id }
+                        : { action: 'faturaKes', id: id, toplu: '1', taslak: tip === 'kesin' ? '0' : '1',
+                            kurumsal_dahil: sec.kurumsalDahil ? '1' : '0' });
                 $.post('', istek, function (res) {
                     if (res.success && tip === 'bildir') {
                         basarili++;
                         $hucre.html('<span class="badge text-bg-success">bildirildi</span> <small class="text-muted">' + kacis(res.message || '') + '</small>');
+                    } else if (res.success && tip === 'iptal') {
+                        basarili++;
+                        $hucre.html('<span class="badge text-bg-secondary">iptal edildi</span> <b>' + kacis(res.fatura_no || s.fatura || '') + '</b>');
+                    } else if (tip === 'iptal' && res.atlandi) {
+                        atlanan++;
+                        $hucre.html('<span class="badge text-bg-secondary">atlandı</span> <small class="text-muted">' + kacis(res.message || '') + '</small>');
                     } else if (res.success) {
                         basarili++;
-                        $hucre.html('<span class="badge text-bg-info">' + (res.belge_turu === 'EARSIV' ? 'e-Arşiv' : 'e-Fatura')
-                            + ' taslak</span>' + (res.uyari ? ' <small class="text-warning">' + kacis(res.uyari) + '</small>' : ''));
+                        basarililar.push(liste[i]);
+                        const tur =res.belge_turu === 'EARSIV' ? 'e-Arşiv' : 'e-Fatura';
+                        let html = tip === 'kesin'
+                            ? '<span class="badge text-bg-success">' + tur + ' kesildi</span> <b>' + kacis(res.fatura_no || '') + '</b>'
+                            : '<span class="badge text-bg-info">' + tur + ' taslak</span>';
+                        if (res.uyari) html += ' <small class="text-warning">' + kacis(res.uyari) + '</small>';
+                        if (tip === 'kesin' && res.bildirim) {
+                            html += '<br><small class="' + (res.bildirim.success ? 'text-muted' : 'text-warning') + '">'
+                                + kacis(res.bildirim.message || '') + '</small>';
+                        }
+                        $hucre.html(html);
+                    } else if (tip === 'taslak' && res.taslak_atlandi) {
+                        // e-Fatura yer tutucu çakışması: taslak oluşmadı, kesin adımına alınır
+                        basarili++;
+                        basarililar.push(liste[i]);
+                        $hucre.html('<span class="badge text-bg-warning">e-Fatura taslak atlandı</span> <small class="text-warning">'
+                            + kacis(res.message || '') + '</small>');
+                    } else if (tip === 'kesin' && res.atlandi) {
+                        atlanan++;
+                        $hucre.html('<span class="badge text-bg-secondary">atlandı</span> <small class="text-muted">' + kacis(res.message || '') + '</small>');
                     } else {
                         hatali++;
                         $hucre.html('<span class="text-danger small"><i class="bi bi-x-circle me-1"></i>' + kacis(res.message || 'Hata') + '</span>');
+                        kesinHata(res.message);
                     }
                 }, 'json').fail(function () {
                     hatali++;
                     $hucre.html('<span class="text-danger small">Bağlantı hatası; sonucu önizlemeden kontrol edin</span>');
+                    kesinHata('Bağlantı hatası');
                 }).always(function () { ilerleme(i + 1); sonraki(i + 1); });
             };
             sonraki(0);

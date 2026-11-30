@@ -437,8 +437,16 @@ function dosyaVersiyonlari($icerik) {
  * şema değiştiren blok reddedilir ve raporda gösterilir.
  */
 function surumBlokAyikla($icerik) {
-    $sql = preg_replace('/\/\*.*?\*\//s', '', (string)$icerik);
-    $sql = preg_replace('/--[^\r\n]*/', '', $sql);
+    /*
+     * Yorumlar metin sabitleri atlanarak temizlenir. Aciklamalarda "--resume"
+     * veya "config/*.php" gecebilir; duz regex bunlari yorum sanip kapanis
+     * tirnagini siler, tirnak dengesi bozulur ve blok hatali reddedilir.
+     */
+    $sql = preg_replace_callback(
+        "/'[^']*(?:''[^']*)*'|--[^\r\n]*|\/\*.*?\*\//s",
+        function ($m) { return $m[0][0] === "'" ? $m[0] : ''; },
+        (string)$icerik
+    ) ?? (string)$icerik;
 
     $yasakli = '/\b(DROP|ALTER|TRUNCATE|CREATE|GRANT|REVOKE|DENY|BACKUP|RESTORE|SHUTDOWN|MERGE|EXEC|EXECUTE|UPDATE|DELETE)\b/i';
 

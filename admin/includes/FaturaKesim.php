@@ -481,6 +481,105 @@ class FaturaKesim
         }
     }
 
+    // =================================================================
+    // İptal (pazaryeri iadesi)
+    // =================================================================
+
+    /**
+     * Siparişin faturası iade nedeniyle iptal edilebilir mi.
+     * Yalnız e-Arşiv + aktif + iptal edilmemiş + sipariş tamamen iade (onaylı).
+     * e-Fatura iptal edilemez: alıcının iade faturası düzenlemesi gerekir.
+     *
+     * @return array ['uygun' => bool, 'kod' => uygun|fatura_yok|iptal|efatura|iade_yok|kismi|..., 'mesaj', 'fatura']
+     */
+    public function iptalUygunluk($siparisId)
+    {
+        $s = $this->db->fetchOne("
+            SELECT PazaryeriSiparisleri_Faturalar_id FROM dbo.PazaryeriSiparisleri
+            WHERE PazaryeriSiparisleri_id = ? AND PazaryeriSiparisleri_Durum = 1
+        ", [(int)$siparisId]);
+        $f = !empty($s['PazaryeriSiparisleri_Faturalar_id']) ? $this->db->fetchOne("
+            SELECT Faturalar_id, Faturalar_FaturaNo, Faturalar_ETTN, Faturalar_Tur, Faturalar_Yon,
+                   Faturalar_Durum, Faturalar_IptalDurumu, Faturalar_OdenecekTutar,
+                   Faturalar_EntegrasyonKanallari_id
+            FROM dbo.Faturalar WHERE Faturalar_id = ?
+        ", [(int)$s['PazaryeriSiparisleri_Faturalar_id']]) : null;
+
+        $sonuc = fn($kod, $mesaj) => ['uygun' => $kod === 'uygun', 'kod' => $kod, 'mesaj' => $mesaj, 'fatura' => $f];
+
+        if (!$f || (int)$f['Faturalar_Durum'] !== 1 || $f['Faturalar_Yon'] !== 'GIDEN') {
+            return $sonuc('fatura_yok', 'Siparişe bağlı aktif giden fatura yok.');
+        }
+        if ((int)$f['Faturalar_IptalDurumu'] === 1) {
+            return $sonuc('iptal', 'Fatura zaten iptal edilmiş.');
+        }
+        if ($f['Faturalar_Tur'] !== 'EARSIV') {
+            return $sonuc('efatura', 'e-Fatura sistem üzerinden iptal edilemez; alıcının iade faturası düzenlemesi gerekir.');
+        }
+        if (trim((string)$f['Faturalar_ETTN']) === '' || !preg_match('/^[A-Z0-9]{3}\d{4}(?!0{9})\d{9}$/', (string)$f['Faturalar_FaturaNo'])) {
+            return $sonuc('numarasiz', 'Fatura numara / ETTN almamış (taslak olabilir); iptal edilemez.');
+        }
+        $iade = $this->iadeDurumu($siparisId);
+        if ($iade === 'kismi') {
+            return $sonuc('kismi', 'Sipariş kısmen iade edilmiş; fatura iptal edilmez.');
+        }
+        if ($iade !== 'tam') {
+            return $sonuc('iade_yok', 'Siparişin pazaryerinde onaylanmış tam iadesi yok.');
+        }
+        return $sonuc('uygun', '');
+    }
+
+    /**
+     * Tamamen iade edilmiş siparişin e-Arşiv faturasını Örnek Holding'de iptal eder (geri alınamaz).
+     * Başarıda Faturalar_IptalDurumu = 1 yazılır (senkron da aynı değeri okur).
+     *
+     * @return array ['success', 'message', 'kod', 'fatura_no']
+     */
+    public function iptal($siparisId)
+    {
+        $u = $this->iptalUygunluk($siparisId);
+        if (!$u['uygun']) {
+            return ['success' => false, 'kod' => $u['kod'], 'message' => $u['mesaj']];
+        }
+        $f = $u['fatura'];
+
+        $api = OrnekHoldingApi::kanaldan((int)$f['Faturalar_EntegrasyonKanallari_id'], $this->userId, $this->db);
+        if (!$api || !$api->hazirMi()) {
+            return ['success' => false, 'kod' => 'kanal', 'message' => $api ? $api->getHata() : 'Faturanın Örnek Holding kanalı bulunamadı.'];
+        }
+        if ($api->testMi()) {
+            return ['success' => false, 'kod' => 'kanal', 'message' => 'Faturanın kanalı TEST ortamında; canlı fatura iptal edilemez.'];
+        }
+
+        // Aynı faturaya eşzamanlı iki iptal isteği gitmesin
+        $kilit = 'ornekholding_iptal_' . (int)$f['Faturalar_id'];
+        if (!$this->kilitAl($kilit)) {
+            return ['success' => false, 'kod' => 'kilit', 'message' => 'Bu fatura için başka bir iptal işlemi sürüyor.'];
+        }
+        try {
+            $guncel = $this->db->fetchOne("SELECT Faturalar_IptalDurumu FROM dbo.Faturalar WHERE Faturalar_id = ?", [(int)$f['Faturalar_id']]);
+            if ((int)($guncel['Faturalar_IptalDurumu'] ?? 0) === 1) {
+                return ['success' => false, 'kod' => 'iptal', 'message' => 'Fatura zaten iptal edilmiş.'];
+            }
+
+            $r = $api->earsivIptal((string)$f['Faturalar_ETTN'], (string)$f['Faturalar_FaturaNo'], (float)$f['Faturalar_OdenecekTutar']);
+            if (!$r['success']) {
+                return ['success' => false, 'kod' => 'servis', 'message' => 'Örnek Holding iptali: ' . $r['message']];
+            }
+
+            $iade = $this->sonIade($siparisId) ?: [];
+            $this->kayitGuncelle((int)$f['Faturalar_id'], [
+                'Faturalar_IptalDurumu'   => 1,
+                'Faturalar_DurumAciklama' => mb_substr('İPTAL: pazaryeri iadesi'
+                    . (!empty($iade['tarih']) ? ' (' . $iade['tarih'] . ')' : '') . ', portaldan iptal edildi', 0, 255),
+            ]);
+            return ['success' => true, 'kod' => 'iptal_edildi', 'fatura_no' => $f['Faturalar_FaturaNo'],
+                    'message' => $f['Faturalar_FaturaNo'] . ' iptal edildi.'];
+        } finally {
+            $this->kilitBirak($kilit);
+        }
+    }
+
     /** kes() gövdesi: kayıt hazırlama, numara, UBL, gönderim (kilit dışarıda) */
     private function kesGonder($api, array $belge, array $tur, $seri, array $xslt, $taslak, $belirsizTekrar, $sirali)
     {
@@ -562,6 +661,15 @@ class FaturaKesim
                     'Faturalar_KesimDurumu'   => $belirsiz ? self::DURUM_GONDERILIYOR : self::DURUM_HATA,
                     'Faturalar_DurumAciklama' => mb_substr((string)$sonuc['message'], 0, 255),
                 ]);
+            }
+            // e-Fatura taslağı: yer tutucu numara Örnek Holding'de gerçek bir faturada kullanılmışsa
+            // (seride …000000000 kesilmiş) LoadInvoice her seferinde reddeder. Belge oluşmadığından
+            // kesin kesim (sıralı numara) güvenle yapılabilir; toplu akış bunu kesin listesine alır.
+            if ($taslak && !$sirali && !$earsiv && self::numaraCakismasi($sonuc['message'])
+                && mb_strpos((string)$sonuc['message'], $no) !== false) {
+                return ['success' => false, 'taslak_atlandi' => true, 'belge_turu' => $belgeTuru, 'ettn' => $ettn,
+                        'message' => 'e-Fatura taslağı yüklenemedi: yer tutucu numara (' . $no . ') Örnek Holding\'de '
+                            . 'başka bir faturada kullanılmış. Ön kontrol yapılamadı; kesin kesimde sıralı numara verilir.'];
             }
             return ['success' => false, 'message' => $sonuc['message'], 'ettn' => $ettn,
                     'fatura_no' => $sirali ? $no : ''];
