@@ -243,6 +243,7 @@ function gorevCalistir(string $gorevKodu, array $params, $db): array
         'cron_log_temizle'      => 'gorevCronLogTemizle',
         'domain_whois_guncelle' => 'gorevDomainWhoisGuncelle',
         'cloudflare_domains'    => 'gorevCloudflareDomains',
+        'dna_domains'           => 'gorevDnaDomains',
         'pazar_puantaj_olustur' => 'gorevPazarPuantajOlustur',
         'gelmedi_sms_gonder'    => 'gorevGelmediSmsGonder',
         'ornekholding_senkron'     => 'gorevOrnekHoldingSenkron',
@@ -379,6 +380,43 @@ function gorevCloudflareDomains(array $params, $db): array
     }
 
     $sonuc = cronOzetle($output ?? [], $ozet);
+
+    return [
+        'durum' => $sonuc['durum'],
+        'sonuc' => $sonuc['sonuc'],
+        'cikti' => $cikti,
+    ];
+}
+
+// ================================================================
+// GÖREV: dna_domains
+// admin/cron/dna-domains.php include edilir (Domain Name API alan adı senkronu).
+// params: {"test": 1} verilirse güncelleme yapılmaz.
+// ================================================================
+function gorevDnaDomains(array $params, $db): array
+{
+    if (!defined('CRON_DISPATCH')) define('CRON_DISPATCH', true);
+
+    $_GET = !empty($params['test']) ? ['test' => 1] : [];
+    unset($_POST['ajax']);
+
+    $output = [];
+    $stats  = [];
+
+    ob_start();
+    require __DIR__ . '/dna-domains.php';
+    $cikti = ob_get_clean();
+
+    $ozet = sprintf(
+        'Basarili: %d, Yeni: %d, Cari tasinan: %d, Degisiklik yok: %d, Basarisiz: %d',
+        $stats['basarili'] ?? 0,
+        $stats['yeni_eklenen'] ?? 0,
+        $stats['cari_tasinan'] ?? 0,
+        $stats['degisiklik_yok'] ?? 0,
+        $stats['basarisiz'] ?? 0
+    );
+
+    $sonuc = cronOzetle($output, $ozet);
 
     return [
         'durum' => $sonuc['durum'],

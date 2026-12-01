@@ -456,6 +456,31 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     break;
                 }
 
+                if (stripos($entegrasyonAdi, 'Domain Name API') !== false) {
+                    // Tek alan adı /domains/info ile sorgulanır; yeni kayıt eklenmez.
+                    if (!defined('CRON_DISPATCH')) define('CRON_DISPATCH', true);
+
+                    $_GET         = [];
+                    $dnaTekDomain = (string) $kayit['abonelik_bilgi'];
+
+                    ob_start();
+                    require __DIR__ . '/../cron/dna-domains.php';
+                    ob_end_clean();
+
+                    $hatalar = array_values(array_filter($output, fn($l) => in_array($l['type'], ['ERROR', 'WARNING'], true)
+                        && !str_starts_with($l['message'], 'Otomatik yenileme kapalı')));
+                    $basarili = array_values(array_filter($output, fn($l) => $l['type'] === 'SUCCESS'));
+
+                    if ($hatalar) {
+                        echo json_encode(['success' => false, 'message' => preg_replace('/^Kritik hata: /', '', $hatalar[0]['message'])]);
+                    } elseif ($basarili) {
+                        echo json_encode(['success' => true, 'message' => preg_replace('/^ID:\d+ - /', '', $basarili[0]['message'])]);
+                    } else {
+                        echo json_encode(['success' => true, 'message' => 'Bitiş tarihi ve fiyat güncel, değişiklik yok.']);
+                    }
+                    break;
+                }
+
                 if (stripos($entegrasyonAdi, 'Cloudflare') !== false) {
                     // Cloudflare API'si tek alan adı sorgusu sunmuyor; hesabın tamamı senkronlanır.
                     if (!defined('CRON_DISPATCH')) define('CRON_DISPATCH', true);
@@ -774,8 +799,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         <div class="card-header">
                             <h3 class="card-title">Abonelik Listesi</h3>
                             <div class="card-tools">
-                                <button type="button" class="btn btn-info btn-sm me-2" onclick="syncCloudflare()">
-                                    <i class="bi bi-cloud-sync"></i> Cloudflare Senkronizasyon
+                                <button type="button" class="btn btn-info btn-sm me-2" onclick="alanAdiSenkron()" title="Cloudflare + Domain Name API">
+                                    <i class="bi bi-cloud-sync"></i> Alan Adı Senkronizasyon
                                 </button>
                                 <button type="button" class="btn btn-secondary btn-sm me-2" onclick="faturamSenkron()">
                                     <i class="bi bi-receipt"></i> Fatura Senkronizasyon
@@ -968,13 +993,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         </div>
     </div>
 
-    <!-- Cloudflare Sync Modal -->
+    <!-- Alan Adı Senkron Modal (Cloudflare / Domain Name API) -->
     <div class="modal fade" id="cfSyncModal" tabindex="-1" data-bs-backdrop="static">
         <div class="modal-dialog modal-lg">
             <div class="modal-content">
                 <div class="modal-header bg-info text-white">
                     <h5 class="modal-title">
-                        <i class="bi bi-cloud-sync"></i> Cloudflare Senkronizasyonu
+                        <i class="bi bi-cloud-sync"></i> Alan Adı Senkronizasyonu
                     </h5>
                     <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
                 </div>
@@ -983,7 +1008,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         <div class="spinner-border text-info" role="status">
                             <span class="visually-hidden">Yükleniyor...</span>
                         </div>
-                        <p class="mt-2 text-muted">Cloudflare API'ye bağlanılıyor, alan adları kontrol ediliyor...<br>Lütfen bekleyin.</p>
+                        <p class="mt-2 text-muted"><span id="cfSyncKaynak">Cloudflare</span> API'ye bağlanılıyor, alan adları kontrol ediliyor...<br>Lütfen bekleyin.</p>
                     </div>
                     <div id="cfSyncResult" class="d-none">
                         <div class="alert alert-success" id="cfSyncSummary"></div>
@@ -1462,51 +1487,72 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             );
         }
         
-        function syncCloudflare() {
-            let cfModal = new bootstrap.Modal(document.getElementById('cfSyncModal'));
-            $('#cfSyncLoading').removeClass('d-none');
-            $('#cfSyncResult').addClass('d-none');
-            $('#cfSyncLogs').html('');
-            cfModal.show();
-            
-            $.post('/admin/cron/cloudflare-domains.php', {ajax: 1}, function(res) {
-                $('#cfSyncLoading').addClass('d-none');
-                $('#cfSyncResult').removeClass('d-none');
-                
-                if (res && res.stats) {
-                    $('#cfSyncSummary').html(`
-                        <strong>Senkronizasyon Tamamlandı!</strong><br>
-                        Güncellenen: <b>${res.stats.basarili}</b> | 
-                        Yeni Eklenen: <b>${res.stats.yeni_eklenen}</b> | 
-                        Değişiklik Yok: <b>${res.stats.degisiklik_yok}</b> |
-                        Cari Taşınan: <b>${res.stats.cari_tasinan || 0}</b> |
-                        Hata: <b>${res.stats.basarisiz}</b>
-                    `);
-                    
-                    let logHtml = '';
-                    (res.logs || []).forEach(log => {
-                        let color = '#fff';
-                        if (log.type === 'SUCCESS') color = '#28a745';
-                        if (log.type === 'ERROR') color = '#dc3545';
-                        if (log.type === 'WARNING') color = '#ffc107';
-                        if (log.type === 'INFO') color = '#17a2b8';
-                        if (log.type === 'DEBUG') color = '#6c757d';
-                        
-                        logHtml += `<div style="color: ${color};">[${log.time}] [${log.type}] ${log.message}</div>`;
-                    });
-                    $('#cfSyncLogs').html(logHtml);
-                    
-                    // İşlem bittikten sonra tabloyu ve istatistikleri yenile
-                    loadStats();
-                    table.ajax.reload(null, false);
-                } else {
-                    $('#cfSyncSummary').removeClass('alert-success').addClass('alert-danger').html('Bilinmeyen bir hata oluştu veya geçerli veri alınamadı.');
+        /**
+         * Alan adı senkronu: kayıtlı tüm sağlayıcılar sırayla çalışır (rate limit / DB çakışması olmasın).
+         * Sağlayıcı eklemek: cron dosyasını yazıp bu listeye eklemek yeterli.
+         */
+        const alanAdiKaynaklari = [
+            { ad: "Cloudflare",      url: "/admin/cron/cloudflare-domains.php" },
+            { ad: "Domain Name API", url: "/admin/cron/dna-domains.php" }
+        ];
+
+        async function alanAdiSenkron() {
+            const modal = bootstrap.Modal.getOrCreateInstance(document.getElementById("cfSyncModal"));
+            const renkler = { SUCCESS: "#28a745", ERROR: "#dc3545", WARNING: "#ffc107", INFO: "#17a2b8", DEBUG: "#6c757d" };
+            const toplam = { basarili: 0, yeni_eklenen: 0, degisiklik_yok: 0, cari_tasinan: 0, basarisiz: 0 };
+            const satirlar = [];
+            let uyari = false;
+
+            $("#cfSyncLoading").removeClass("d-none");
+            $("#cfSyncResult").addClass("d-none");
+            $("#cfSyncLogs").html("");
+            $("#cfSyncSummary").removeClass("alert-danger alert-warning").addClass("alert-success");
+            modal.show();
+
+            for (const k of alanAdiKaynaklari) {
+                $("#cfSyncKaynak").text(k.ad);
+                let res = null;
+                try {
+                    res = await $.post(k.url, { ajax: 1 });
+                } catch (e) {
+                    res = null;
                 }
-            }).fail(function() {
-                $('#cfSyncLoading').addClass('d-none');
-                $('#cfSyncResult').removeClass('d-none');
-                $('#cfSyncSummary').removeClass('alert-success').addClass('alert-danger').html('Sunucuya bağlanırken hata oluştu!');
-            });
+
+                if (!res || !res.stats) {
+                    uyari = true;
+                    toplam.basarisiz++;
+                    satirlar.push(`<div style="color:${renkler.ERROR};">[${k.ad}] Sunucuya bağlanırken hata oluştu veya geçerli veri alınamadı.</div>`);
+                    continue;
+                }
+
+                if (res.success === false) uyari = true;
+                Object.keys(toplam).forEach(a => toplam[a] += parseInt(res.stats[a] || 0, 10));
+
+                const s = res.stats;
+                satirlar.push(`<div class="fw-bold text-white mt-2">── ${k.ad}: güncellenen ${s.basarili || 0}, yeni ${s.yeni_eklenen || 0}, değişiklik yok ${s.degisiklik_yok || 0}, cari taşınan ${s.cari_tasinan || 0}, hata ${s.basarisiz || 0}</div>`);
+                (res.logs || []).forEach(log => {
+                    const mesaj = $("<div>").text(log.message).html();
+                    satirlar.push(`<div style="color:${renkler[log.type] || "#fff"};">[${log.time}] [${log.type}] ${mesaj}</div>`);
+                });
+            }
+
+            $("#cfSyncLoading").addClass("d-none");
+            $("#cfSyncResult").removeClass("d-none");
+            if (uyari) $("#cfSyncSummary").removeClass("alert-success").addClass("alert-warning");
+            $("#cfSyncSummary").html(`
+                <strong>Senkronizasyon Tamamlandı!</strong><br>
+                Güncellenen: <b>${toplam.basarili}</b> |
+                Yeni Eklenen: <b>${toplam.yeni_eklenen}</b> |
+                Değişiklik Yok: <b>${toplam.degisiklik_yok}</b> |
+                Cari Taşınan: <b>${toplam.cari_tasinan}</b> |
+                Hata: <b>${toplam.basarisiz}</b>
+            `);
+            $("#cfSyncLogs").html(satirlar.join(""));
+
+            // Tablo istemci tarafında doldurulur (ajax kaynağı yok): table.ajax.reload() sayfayı GET ile çekip
+            // "Invalid JSON response" veriyordu.
+            loadStats();
+            loadList();
         }
 
         /**
