@@ -528,14 +528,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $forceAdd = isset($_POST['force_add']) && $_POST['force_add'] === '1';
 
                 // TC Kimlik No mükerrer kontrolü (kendisi hariç, force ile GEÇİLEMEZ)
-                // Aktif/pasif ayrımı yapılmaz; aynı TC hiçbir başka kayıtta olamaz
+                // TC değiştiyse aktif/pasif hiçbir başka kayıtta olamaz. TC aynı kaldıysa yalnız iki AKTİF kayıt
+                // engellenir; önceki çalışma dönemine ait pasif kayıt güncellemeyi (ör. çıkış girişi) durdurmaz
                 if (!empty($tc_kimlik)) {
-                    $tcKontrol = $db->fetchOne(
+                    $mevcutTc = $db->fetchOne("SELECT kullanici_tc_kimlik_no FROM kullanicilar WHERE kullanici_id = ?", [$id]);
+                    $tcDegisti = trim($mevcutTc['kullanici_tc_kimlik_no'] ?? '') !== $tc_kimlik;
+                    $tcKontrol = ($tcDegisti || $durum === 1) ? $db->fetchOne(
                         "SELECT kullanici_id, kullanici_ad, kullanici_soyad, kullanici_durum
                          FROM kullanicilar
-                         WHERE kullanici_tc_kimlik_no = ? AND kullanici_id != ?",
+                         WHERE kullanici_tc_kimlik_no = ? AND kullanici_id != ?" . ($tcDegisti ? '' : ' AND kullanici_durum = 1'),
                         [$tc_kimlik, $id]
-                    );
+                    ) : null;
                     if ($tcKontrol) {
                         echo json_encode([
                             'success' => false,

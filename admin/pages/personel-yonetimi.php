@@ -281,6 +281,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new Exception('Bu email adresi zaten kayıtlı');
             }
             
+            // TC Kimlik No mükerrer kontrolü (aktif/pasif fark etmez)
+            if (!empty($tc_kimlik)) {
+                $tcKontrol = $db->fetchOne("SELECT kullanici_ad, kullanici_soyad FROM kullanicilar WHERE kullanici_tc_kimlik_no = ?", [$tc_kimlik]);
+                if ($tcKontrol) {
+                    throw new Exception('Bu TC Kimlik No zaten kayıtlı: ' . $tcKontrol['kullanici_ad'] . ' ' . $tcKontrol['kullanici_soyad']);
+                }
+            }
+            
             $id = $db->insert('kullanicilar', [
                 'kullanici_email' => $email,
                 'kullanici_sifre_hash' => password_hash($sifre, PASSWORD_DEFAULT),
@@ -417,6 +425,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
             if (!PageAuth::personelFirmadaMi($kisitFirmaId, $id)) {
                 throw new Exception('Bu personel üzerinde işlem yetkiniz yok.');
+            }
+
+            // Aktif ederken aynı TC ile başka bir aktif kayıt olamaz
+            if ($durum === 1) {
+                $tcKontrol = $db->fetchOne(
+                    "SELECT d.kullanici_ad, d.kullanici_soyad
+                     FROM kullanicilar k
+                     INNER JOIN kullanicilar d ON d.kullanici_tc_kimlik_no = k.kullanici_tc_kimlik_no AND d.kullanici_id <> k.kullanici_id
+                     WHERE k.kullanici_id = ? AND k.kullanici_tc_kimlik_no <> '' AND d.kullanici_durum = 1",
+                    [$id]
+                );
+                if ($tcKontrol) {
+                    throw new Exception('Bu TC Kimlik No ile aktif bir personel zaten var: ' . $tcKontrol['kullanici_ad'] . ' ' . $tcKontrol['kullanici_soyad']);
+                }
             }
 
             $db->update('kullanicilar', [
