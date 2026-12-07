@@ -564,6 +564,15 @@ class FaturaKesim
 
             $r = $api->earsivIptal((string)$f['Faturalar_ETTN'], (string)$f['Faturalar_FaturaNo'], (float)$f['Faturalar_OdenecekTutar']);
             if (!$r['success']) {
+                // [10020]: fatura Örnek Holding'de zaten iptal (senkron bayrağı geri yazmış olabilir); portalda da işaretlenir
+                if (strpos((string)$r['message'], '[10020]') !== false) {
+                    $this->kayitGuncelle((int)$f['Faturalar_id'], [
+                        'Faturalar_IptalDurumu'   => 1,
+                        'Faturalar_DurumAciklama' => 'İPTAL: Örnek Holding\'de zaten iptal edilmiş, portalda işaretlendi',
+                    ]);
+                    return ['success' => false, 'kod' => 'iptal',
+                            'message' => 'Fatura Örnek Holding\'de zaten iptal edilmiş; portalda iptal olarak işaretlendi.'];
+                }
                 return ['success' => false, 'kod' => 'servis', 'message' => 'Örnek Holding iptali: ' . $r['message']];
             }
 

@@ -478,7 +478,7 @@ class OrnekHoldingSenkron
             // Aktif kayıt her zaman önceliklidir: mükerrer olduğu için pasiflenmiş
             // bir satır bulunursa onu diriltmek, aktif eşiyle çakışmaya yol açar.
             $mevcut = $this->db->fetchOne(
-                "SELECT TOP 1 Faturalar_id, Faturalar_Cari_id, Faturalar_Durum, Faturalar_DurumAciklama
+                "SELECT TOP 1 Faturalar_id, Faturalar_Cari_id, Faturalar_Durum, Faturalar_DurumAciklama, Faturalar_IptalDurumu
                    FROM Faturalar
                   WHERE Faturalar_ETTN = ? AND Faturalar_Tur = ?
                   ORDER BY Faturalar_Durum DESC, Faturalar_id ASC",
@@ -490,6 +490,11 @@ class OrnekHoldingSenkron
                 $data['Faturalar_GuncellemeTarihi']     = date('Y-m-d H:i:s');
                 if ($cariId && empty($mevcut['Faturalar_Cari_id'])) {
                     $data['Faturalar_Cari_id'] = $cariId;
+                }
+                // İptal geri alınamaz: iptal kayıt 0'a dönmez. e-Arşiv listesi iptal faturayı
+                // aynı ETTN ile bir de iptalsiz (EARSIVFATURA / RAPORLANDI) döndürebiliyor.
+                if ((int)$mevcut['Faturalar_IptalDurumu'] === 1 && empty($f['iptal'])) {
+                    unset($data['Faturalar_IptalDurumu'], $data['Faturalar_DurumAciklama']);
                 }
                 // Pasif kayıt (mükerrer veya elle kapatılmış) pasif kalır.
                 // İstisna: taslak diye pasife alınmış kayıt numara aldıysa yeniden aktif olur.
