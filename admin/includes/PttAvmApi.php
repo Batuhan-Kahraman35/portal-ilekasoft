@@ -214,6 +214,7 @@ class PttAvmApi extends PazaryeriApi
         $kalemler = [];
         $durumlar = [];
         $toplam   = 0.0;
+        $kargo    = 0.0;
         $tutarVar = false;
         $gorulen  = [];
         foreach ($kayitlar as $kayit) {
@@ -236,6 +237,7 @@ class PttAvmApi extends PazaryeriApi
                 $adet  = max(1, (int)($it['toplamIslemAdedi'] ?? 1));
                 if ($dahil !== null && $this->siparisDurumKodu($hamDurum) !== 'iptal') {
                     $toplam  += $dahil;
+                    $kargo   += (float)$this->sayi($it['cargoPrice'] ?? null);
                     $tutarVar = true;
                 }
 
@@ -300,14 +302,14 @@ class PttAvmApi extends PazaryeriApi
             'tip'     => $s['faturaTip'] ?? ($s['faturaType'] ?? null)
         ], fn($v) => $v !== null && $v !== '');
 
-        $kargoTutari = $this->sayi($s['kargoTutari'] ?? null);
-
+        // Sipariş düzeyindeki kargoTutari satıcının ödediği kargodur (kargoKimden=tedarikci_indirimi,
+        // müşteri ödemesine girmez); toplama yalnız kalemlerde müşteriden alınan kargo (cargoPrice) eklenir.
         return [
             'disId'          => (string)$s['siparisNo'],
             'siparisNo'      => (string)$s['siparisNo'],
             'durumKod'       => $durumKod,
             'hamDurum'       => $hamDurumlar ? implode(',', $hamDurumlar) : null,
-            'toplamTutar'    => $tutarVar ? round($toplam + (float)$kargoTutari, 2) : null,
+            'toplamTutar'    => $tutarVar ? round($toplam + $kargo, 2) : null,
             'paraBirimi'     => 'TRY',
             'musteriAdi'     => $unvan !== '' ? $unvan : ($fatAdi !== '' ? $fatAdi : ($musteri !== '' ? $musteri : null)),
             'aliciAdi'       => $musteri !== '' ? $musteri : null,
