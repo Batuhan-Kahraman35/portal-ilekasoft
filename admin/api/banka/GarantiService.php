@@ -318,7 +318,11 @@ class GarantiService extends BaseBankaService
 
         return [
             'identifier'        => 'GRN-' . ($t['unitNum'] ?? '') . '-' . ($t['accountNum'] ?? '') . '-' . $tekil,
-            'islemTarihi'       => $this->parseTarih($t['activityDate'] ?? null),
+            // activityDate yalnız tarih taşır; saat transactionInstanceId zaman damgasında (2026-11-08T03:29:49.534548)
+            'islemTarihi'       => $this->parseTarih(
+                preg_match('/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/', (string)($t['transactionInstanceId'] ?? ''), $m)
+                    ? $m[0] : ($t['activityDate'] ?? null)
+            ),
             'tutar'             => abs($tutar),
             'borcAlacak'        => $borcAlacak,
             'aciklama'          => $aciklama,
