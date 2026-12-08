@@ -22,6 +22,7 @@ require_once __DIR__ . '/YapiKrediService.php';
 require_once __DIR__ . '/SekerBankService.php';
 require_once __DIR__ . '/AnadolubankService.php';
 require_once __DIR__ . '/DenizbankService.php';
+require_once __DIR__ . '/GarantiService.php';
 
 class BankaServiceFactory
 {
@@ -128,7 +129,7 @@ class BankaServiceFactory
                 
             case self::GARANTI:
             case self::GARANTI_ALT:
-                throw new \Exception("Garanti servisi henüz hazır değil.");
+                return new GarantiService($apiKimlikId, $kullaniciId, $kaynak);
                 
             case self::DENIZBANK:
             case self::DENIZBANK_ALT:
