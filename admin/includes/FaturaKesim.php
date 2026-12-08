@@ -487,7 +487,7 @@ class FaturaKesim
 
     /**
      * Siparişin faturası iade nedeniyle iptal edilebilir mi.
-     * Yalnız e-Arşiv + aktif + iptal edilmemiş + sipariş tamamen iade (onaylı).
+     * Yalnız e-Arşiv + aktif + iptal edilmemiş + sipariş tamamen iade (onaylı) ya da pazaryerinde iptal.
      * e-Fatura iptal edilemez: alıcının iade faturası düzenlemesi gerekir.
      *
      * @return array ['uygun' => bool, 'kod' => uygun|fatura_yok|iptal|efatura|iade_yok|kismi|..., 'mesaj', 'fatura']
@@ -495,7 +495,7 @@ class FaturaKesim
     public function iptalUygunluk($siparisId)
     {
         $s = $this->db->fetchOne("
-            SELECT PazaryeriSiparisleri_Faturalar_id FROM dbo.PazaryeriSiparisleri
+            SELECT PazaryeriSiparisleri_Faturalar_id, PazaryeriSiparisleri_DurumKod FROM dbo.PazaryeriSiparisleri
             WHERE PazaryeriSiparisleri_id = ? AND PazaryeriSiparisleri_Durum = 1
         ", [(int)$siparisId]);
         $f = !empty($s['PazaryeriSiparisleri_Faturalar_id']) ? $this->db->fetchOne("
@@ -518,6 +518,10 @@ class FaturaKesim
         }
         if (trim((string)$f['Faturalar_ETTN']) === '' || !preg_match('/^[A-Z0-9]{3}\d{4}(?!0{9})\d{9}$/', (string)$f['Faturalar_FaturaNo'])) {
             return $sonuc('numarasiz', 'Fatura numara / ETTN almamış (taslak olabilir); iptal edilemez.');
+        }
+        // Teslimden önce pazaryerinde iptal edilen sipariş: iade kaydı oluşmaz, fatura doğrudan iptal edilir
+        if (($s['PazaryeriSiparisleri_DurumKod'] ?? '') === 'iptal') {
+            return $sonuc('uygun', '');
         }
         $iade = $this->iadeDurumu($siparisId);
         if ($iade === 'kismi') {
@@ -579,7 +583,7 @@ class FaturaKesim
             $iade = $this->sonIade($siparisId) ?: [];
             $this->kayitGuncelle((int)$f['Faturalar_id'], [
                 'Faturalar_IptalDurumu'   => 1,
-                'Faturalar_DurumAciklama' => mb_substr('İPTAL: pazaryeri iadesi'
+                'Faturalar_DurumAciklama' => mb_substr('İPTAL: pazaryeri ' . ($iade ? 'iadesi' : 'iptali')
                     . (!empty($iade['tarih']) ? ' (' . $iade['tarih'] . ')' : '') . ', portaldan iptal edildi', 0, 255),
             ]);
             return ['success' => true, 'kod' => 'iptal_edildi', 'fatura_no' => $f['Faturalar_FaturaNo'],

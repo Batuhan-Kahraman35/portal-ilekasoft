@@ -124,7 +124,7 @@ function tarihGecerli($t)
  *   hata         → hatalı ya da sonucu belirsiz kesim
  *   bildirilmedi → bildirim destekleyen pazaryerinde kesinleşmiş fatura var, pazaryerine bildirilmemiş
  *                  (liste satırındaki bildirim_durum 'hayir' / 'bilinmiyor' ile aynı kapsam)
- *   iade_aktif   → tamamen iade edilmiş (onaylı) siparişte iptal edilmemiş fatura duruyor
+ *   iade_aktif   → tamamen iade edilmiş (onaylı) ya da pazaryerinde iptal edilmiş siparişte iptal edilmemiş fatura duruyor
  *                  (e-Arşiv iptal edilebilir, e-Fatura için alıcının iade faturası gerekir)
  */
 function faturaFiltreSql($tur)
@@ -161,8 +161,9 @@ function faturaFiltreSql($tur)
                               AND NULLIF(JSON_VALUE(s.PazaryeriSiparisleri_HamVeri, '$.invoiceLink'), '') IS NOT NULL)
                      AND ISNULL(" . FaturaKesim::iadeDurumSql('s') . ", '') <> 'tam')";
         case 'iade_aktif':
+            // Teslimden önce pazaryerinde iptal edilen sipariş de kapsamda (iade kaydı oluşmaz)
             return "(" . sprintf($faturaVar, "fa.Faturalar_Durum = 1 AND fa.Faturalar_IptalDurumu = 0 AND fa.Faturalar_Yon = 'GIDEN'") . "
-                     AND " . FaturaKesim::iadeDurumSql('s') . " = 'tam')";
+                     AND (s.PazaryeriSiparisleri_DurumKod = 'iptal' OR " . FaturaKesim::iadeDurumSql('s') . " = 'tam'))";
     }
     return '';
 }

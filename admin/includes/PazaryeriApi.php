@@ -706,11 +706,16 @@ abstract class PazaryeriApi
 
         if ($mevcut) {
             // Bölünen pakette eski paket iptal olur, yenisi aynı sipariş no ile gelir.
-            // İptal paket, başka paketin aktif kaydını ezmez.
+            // İptal paket, başka paketin aktif kaydını ezmez. Paket numarası gelmeyen iptal
+            // (Hepsiburada: iptal edilen kalemde packageNumber dönmez) başka paket sayılmaz.
             if (($veri['PazaryeriSiparisleri_DurumKod'] ?? '') === 'iptal'
                 && ($mevcut['PazaryeriSiparisleri_DurumKod'] ?? '') !== 'iptal'
+                && (string)$veri['PazaryeriSiparisleri_PaketNo'] !== ''
                 && (string)$mevcut['PazaryeriSiparisleri_PaketNo'] !== (string)$veri['PazaryeriSiparisleri_PaketNo']) {
                 return (int)$mevcut['PazaryeriSiparisleri_id'];
+            }
+            if ((string)$veri['PazaryeriSiparisleri_PaketNo'] === '') {
+                $veri['PazaryeriSiparisleri_PaketNo'] = $mevcut['PazaryeriSiparisleri_PaketNo'];
             }
 
             $veri['PazaryeriSiparisleri_GuncelleyenKullanici'] = $this->userId;
