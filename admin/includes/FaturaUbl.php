@@ -54,8 +54,9 @@ class FaturaUbl
      *   notlar  [string, ...]  (cbc:Note)
      *   siparis [no, tarih(Y-m-d)]  (isteğe bağlı; cac:OrderReference)
      *   satici  [vkn, unvan, vergi_dairesi, adres, il, ilce, telefon, eposta],
-     *   alici   [kimlik, kimlik_tur VKN|TCKN, unvan, ad, soyad, vergi_dairesi, adres, il, ilce, ulke, telefon, eposta],
-     *   odeme   [kod, hesaplar[ [iban, banka, sube, para] ]]  (boşsa PaymentMeans yazılmaz)
+     *   alici   [kimlik, kimlik_tur VKN|TCKN, unvan, ad, soyad, vergi_dairesi, adres, il, ilce, ulke, ulke_kodu, telefon, eposta],
+     *   istisna [kod, aciklama]  (tip ISTISNA; %0 KDV alt toplamlarına yazılır)
+     *   odeme  [kod, hesaplar[ [iban, banka, sube, para] ]]  (boşsa PaymentMeans yazılmaz)
      *   kalemler[ [ad, miktar, birim, matrah, kdv_oran, kdv, brut] ],
      *   toplam  [matrah, kdv, genel, kdv_gruplari{oran => [matrah, kdv]}]
      */
@@ -171,7 +172,7 @@ class FaturaUbl
         $x .= '<cac:TaxTotal><cbc:TaxAmount currencyID="' . $para . '">' . $t($b['toplam']['kdv']) . '</cbc:TaxAmount>';
         $sira = 1;
         foreach ($b['toplam']['kdv_gruplari'] as $oran => $g) {
-            $x .= self::vergiAlt($g['matrah'], $g['kdv'], $oran, $para, $sira++);
+            $x .= self::vergiAlt($g['matrah'], $g['kdv'], $oran, $para, $sira++, $b['istisna'] ?? null);
         }
         $x .= '</cac:TaxTotal>' . "\n";
 
@@ -195,7 +196,7 @@ class FaturaUbl
                 . '<cbc:InvoicedQuantity unitCode="' . $e($k['birim'] ?? 'C62') . '">' . self::sayi($miktar) . '</cbc:InvoicedQuantity>'
                 . '<cbc:LineExtensionAmount currencyID="' . $para . '">' . $t($k['matrah']) . '</cbc:LineExtensionAmount>'
                 . '<cac:TaxTotal><cbc:TaxAmount currencyID="' . $para . '">' . $t($k['kdv']) . '</cbc:TaxAmount>'
-                . self::vergiAlt($k['matrah'], $k['kdv'], $k['kdv_oran'], $para, 1)
+                . self::vergiAlt($k['matrah'], $k['kdv'], $k['kdv_oran'], $para, 1, $b['istisna'] ?? null)
                 . '</cac:TaxTotal>'
                 . '<cac:Item><cbc:Name>' . $e($k['ad']) . '</cbc:Name></cac:Item>'
                 . '<cac:Price><cbc:PriceAmount currencyID="' . $para . '">'
@@ -207,14 +208,21 @@ class FaturaUbl
         return $x;
     }
 
-    private static function vergiAlt($matrah, $kdv, $oran, $para, $sira)
+    private static function vergiAlt($matrah, $kdv, $oran, $para, $sira, $istisna = null)
     {
+        // GİB: %0 KDV'li alt toplamda istisna kodu/açıklaması TaxScheme'den önce gelir
+        $muafiyet = '';
+        if ($istisna && (float)$oran == 0.0) {
+            $e = fn($s) => htmlspecialchars((string)$s, ENT_XML1, 'UTF-8');
+            $muafiyet = '<cbc:TaxExemptionReasonCode>' . $e($istisna['kod']) . '</cbc:TaxExemptionReasonCode>'
+                      . '<cbc:TaxExemptionReason>' . $e($istisna['aciklama']) . '</cbc:TaxExemptionReason>';
+        }
         return '<cac:TaxSubtotal>'
             . '<cbc:TaxableAmount currencyID="' . $para . '">' . self::tutar($matrah) . '</cbc:TaxableAmount>'
             . '<cbc:TaxAmount currencyID="' . $para . '">' . self::tutar($kdv) . '</cbc:TaxAmount>'
             . '<cbc:CalculationSequenceNumeric>' . (int)$sira . '</cbc:CalculationSequenceNumeric>'
             . '<cbc:Percent>' . number_format((float)$oran, 2, '.', '') . '</cbc:Percent>'
-            . '<cac:TaxCategory><cac:TaxScheme><cbc:Name>KDV</cbc:Name><cbc:TaxTypeCode>0015</cbc:TaxTypeCode></cac:TaxScheme></cac:TaxCategory>'
+            . '<cac:TaxCategory>' . $muafiyet . '<cac:TaxScheme><cbc:Name>KDV</cbc:Name><cbc:TaxTypeCode>0015</cbc:TaxTypeCode></cac:TaxScheme></cac:TaxCategory>'
             . '</cac:TaxSubtotal>';
     }
 
@@ -227,7 +235,9 @@ class FaturaUbl
             . '<cbc:CitySubdivisionName>' . $e($p['ilce'] ?? '') . '</cbc:CitySubdivisionName>'
             . '<cbc:CityName>' . $e($p['il'] ?? '') . '</cbc:CityName>'
             . '<cbc:PostalZone>' . $e($p['posta_kodu'] ?? '') . '</cbc:PostalZone><cbc:Region/>'
-            . '<cac:Country><cbc:Name>' . $e($p['ulke'] ?? 'Türkiye') . '</cbc:Name></cac:Country>'
+            . '<cac:Country>'
+            . (!empty($p['ulke_kodu']) ? '<cbc:IdentificationCode>' . $e($p['ulke_kodu']) . '</cbc:IdentificationCode>' : '')
+            . '<cbc:Name>' . $e($p['ulke'] ?? 'Türkiye') . '</cbc:Name></cac:Country>'
             . '</cac:PostalAddress>';
     }
 

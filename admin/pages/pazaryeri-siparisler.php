@@ -772,6 +772,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $belge   = $b['belge'];
                 $firmaId = (int)$belge['firma']['firma_id'];
 
+                // Mikro ihracat (İSTİSNA) faturası önizlemeyle tek tek kesilir
+                if ($toplu && !empty($belge['mikro_ihracat'])) {
+                    echo json_encode(['success' => false, 'atlandi' => true,
+                        'message' => 'Mikro ihracat siparişi (İSTİSNA faturası); tek tek kesin.'], $jsonBayrak);
+                    exit;
+                }
+
                 // Örnek Holding kanalı yalnız siparişin firmasının kanallarından seçilebilir
                 $tbKanallar = $fk->ornekholdingKanallari($firmaId);
                 $tbKanalId  = (int)($_POST['tb_kanal'] ?? 0);
@@ -801,6 +808,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         'para'        => $belge['para'],
                         'siparis_no'  => $belge['siparis_no'],
                         'pazaryeri'   => $belge['pazaryeri'],
+                        'fatura_tipi' => $belge['tip'],
                         'yontem'      => $belge['tutar_yontemi'],
                         'tb_kanallar' => $tbKanallar,
                         'tb_kanal'    => $tbKanalId,
@@ -2186,6 +2194,7 @@ $duzenleyebilir = !empty($pagePermissions['can_edit']);
 
             let html = '<div class="alert ' + (efatura ? 'alert-primary' : 'alert-info') + ' d-flex flex-wrap gap-3 align-items-center">'
                 + '<span class="badge ' + (efatura ? 'text-bg-primary' : 'text-bg-info') + ' fs-6">' + (efatura ? 'e-Fatura' : 'e-Arşiv') + '</span>'
+                + (v.fatura_tipi === 'ISTISNA' ? '<span class="badge text-bg-warning fs-6">İSTİSNA</span>' : '')
                 + (o.gib_unvan ? '<span><i class="bi bi-building me-1"></i>GİB: ' + kacis(o.gib_unvan) + '</span>' : '')
                 + '<span>Seri <b>' + kacis(o.seri || '-') + '</b> · ' + (o.numara_yontemi === 'sirali' ? 'sıralı' : 'Örnek Holding atar') + '</span>'
                 + (o.tahmini_numara ? '<span>Tahmini no <b>' + kacis(o.tahmini_numara) + '</b></span>' : '')

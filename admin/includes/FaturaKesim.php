@@ -49,6 +49,9 @@ class FaturaKesim
     /** Nihai tüketici (TCKN bilinmiyor) */
     const ANONIM_TCKN = '11111111111';
 
+    /** Yurt dışı alıcı (GİB: e-Arşiv mikro ihracat faturasında alıcı VKN) */
+    const YURTDISI_VKN = '2222222222';
+
     /** Kalem tutarı ile sipariş toplamı arasındaki kabul edilebilir fark (kuruş yuvarlama) */
     const TOPLAM_TOLERANS = 0.05;
 
@@ -175,7 +178,16 @@ class FaturaKesim
         $vergiNo = preg_replace('/\D/', '', (string)$s['PazaryeriSiparisleri_VergiNo']);
         $tckn    = preg_replace('/\D/', '', (string)$s['PazaryeriSiparisleri_TCKN']);
 
-        if (strlen($vergiNo) === 10) {
+        // Mikro ihracat: fatura adresi yurt dışı (Trendyol yurt dışı siparişinde teslimat
+        // Trendyol'un yurt içi aktarma deposudur, ülke fatura adresinden okunur).
+        // Maskeli adreste countryCode "***" gelir; yalnız geçerli ISO kodu ihracat sayılır.
+        $ulkeKodu = strtoupper(trim((string)($adr['countryCode'] ?? '')));
+        $ihracat  = (bool)preg_match('/^[A-Z]{2}$/', $ulkeKodu) && $ulkeKodu !== 'TR';
+
+        if ($ihracat) {
+            $kimlik = self::YURTDISI_VKN; $kimlikTur = 'VKN';
+            $unvan  = trim((string)($adr['company'] ?? '')) ?: $tamAd;
+        } elseif (strlen($vergiNo) === 10) {
             $kimlik = $vergiNo; $kimlikTur = 'VKN';
             $unvan  = trim((string)($adr['company'] ?? $adr['unvan'] ?? '')) ?: $tamAd;
         } elseif (strlen($vergiNo) === 11) {
@@ -217,16 +229,17 @@ class FaturaKesim
             'unvan'         => self::buyukHarf($unvan),
             'ad'            => self::buyukHarf($ad),
             'soyad'         => self::buyukHarf($soyad),
-            'vergi_dairesi' => $kimlik === self::ANONIM_TCKN ? '' : self::buyukHarf($vd),
+            'vergi_dairesi' => ($kimlik === self::ANONIM_TCKN || $ihracat) ? '' : self::buyukHarf($vd),
             'adres'         => self::buyukHarf($adresSatiri),
             'posta_kodu'    => $postaKodu,
             'il'            => self::buyukHarf($il),
             'ilce'          => self::buyukHarf($ilce),
-            'ulke'          => 'TÜRKİYE',
+            'ulke'          => $ihracat ? self::buyukHarf((string)($adr['country'] ?? $adr['countryName'] ?? self::ulkeAdi($ulkeKodu))) : 'TÜRKİYE',
+            'ulke_kodu'     => $ihracat ? $ulkeKodu : '',
             'telefon'       => '',
             'eposta'        => (string)($s['PazaryeriSiparisleri_Eposta'] ?? ''),
         ];
-        if ($kimlikTur === 'VKN' && $vd === '') {
+        if ($kimlikTur === 'VKN' && $vd === '' && !$ihracat) {
             $uyarilar[] = 'Kurumsal alıcının vergi dairesi boş.';
         }
 
@@ -258,8 +271,29 @@ class FaturaKesim
         // Faturadaki kalem adı: PazaryeriAyarlari 'FaturaKalemAdi'; yoksa pazaryerindeki ürün adı
         $kalemAdi = $this->pazaryeriAyar('FaturaKalemAdi', $kanalId, $pazaryeriId);
 
+        // Mikro ihracat: İSTİSNA faturası, tüm kalemler %0 KDV (tutar KDV dahil tutara eşit kalır).
+        // İstisna kodu/açıklaması PazaryeriAyarlari'ndan (kanal → pazaryeri → genel); yoksa GİB 301.
+        $istisna = null;
+        if ($ihracat) {
+            $istisna = [
+                'kod'      => $this->pazaryeriAyar('MikroIhracatIstisnaKodu', $kanalId, $pazaryeriId) ?: '301',
+                'aciklama' => $this->pazaryeriAyar('MikroIhracatIstisnaAciklama', $kanalId, $pazaryeriId) ?: '11/1-a Mal ihracatı',
+            ];
+            $uyarilar[] = 'Mikro ihracat (fatura ülkesi ' . $ulkeKodu . '): e-Arşiv İSTİSNA faturası, istisna kodu '
+                        . $istisna['kod'] . ', KDV %0. İlk kesimi taslak olarak yükleyip portalda kontrol edin.';
+        }
+
         $kalemler = [];
         foreach ($kalemSatirlar as $i => $k) {
+            if ($ihracat) {
+                $kalemler[] = self::kalem(
+                    $kalemAdi ?: ($k['PazaryeriSiparisKalemleri_UrunAdi'] ?: 'Ürün'),
+                    (float)$k['PazaryeriSiparisKalemleri_Miktar'] ?: 1,
+                    $brutler[$i],
+                    0.0
+                );
+                continue;
+            }
             // Varsayılan KDV oranı BİLEREK yok: yanlış oranla kesilen fatura iptal/iade gerektirir
             $oran = $k['KdvOran'];
             if ($oran === null || $oran === '' || !is_numeric($oran)) {
@@ -307,6 +341,9 @@ class FaturaKesim
             'siparis_no'     => $siparisNo,
             'siparis_tarihi' => $s['SiparisGunu'],
             'pazaryeri'      => $pyAd,
+            'tip'            => $ihracat ? 'ISTISNA' : 'SATIS',
+            'mikro_ihracat'  => $ihracat,
+            'istisna'        => $istisna,
             'notlar'         => $not !== '' ? [$not] : [],
             'tutar_yontemi'  => $yontem,
         ];
@@ -732,7 +769,8 @@ class FaturaKesim
             'no'             => $no,
             'earsiv'         => $earsiv,
             'senaryo'        => $earsiv ? 'EARSIVFATURA' : 'TEMELFATURA',
-            'tip'            => 'SATIS',
+            'tip'            => $belge['tip'] ?? 'SATIS',
+            'istisna'        => $belge['istisna'] ?? null,
             'tarih'          => date('Y-m-d'),
             'saat'           => date('H:i:s'),
             'para'           => $belge['para'],
@@ -843,7 +881,8 @@ class FaturaKesim
     private function belgeTuru($api, array $belge)
     {
         $kimlik = $belge['alici']['kimlik'];
-        if ($kimlik === self::ANONIM_TCKN) {
+        // Nihai tüketici ve yurt dışı alıcı GİB'de mükellef olamaz → e-Arşiv
+        if ($kimlik === self::ANONIM_TCKN || !empty($belge['mikro_ihracat'])) {
             return ['success' => true, 'earsiv' => true, 'alias' => '', 'unvan' => ''];
         }
         $m = $api->mukellefSorgula($kimlik);
@@ -1025,7 +1064,7 @@ class FaturaKesim
             'Faturalar_EntegrasyonKanallari_id' => (int)$kanalId,
             'Faturalar_Tur'                     => $belgeTuru,
             'Faturalar_Senaryo'                 => $belgeTuru === 'EARSIV' ? 'EARSIVFATURA' : 'TEMELFATURA',
-            'Faturalar_FaturaTipi'              => 'SATIS',
+            'Faturalar_FaturaTipi'              => $belge['tip'] ?? 'SATIS',
             'Faturalar_Tarih'                   => date('Y-m-d'),
             'Faturalar_CariUnvan'               => mb_substr($belge['alici']['unvan'], 0, 255),
             'Faturalar_CariVKN'                 => $belge['alici']['kimlik'],
@@ -1130,6 +1169,13 @@ class FaturaKesim
             'kdv_oran' => $oran,
             'kdv'      => round($brut - $matrah, 2),
         ];
+    }
+
+    /** ISO ülke kodunun Türkçe adı (intl yoksa kod döner) */
+    private static function ulkeAdi($kod)
+    {
+        $ad = class_exists('Locale') ? (string)Locale::getDisplayRegion('-' . $kod, 'tr') : '';
+        return ($ad !== '' && $ad !== $kod) ? $ad : $kod;
     }
 
     private static function toplamlar(array $kalemler)
