@@ -381,6 +381,31 @@ class IdefixApi extends PazaryeriApi
     }
 
     // =================================================================
+    // Fatura bildirimi
+    // =================================================================
+
+    /**
+     * e-Fatura / e-Arşiv bağlantısını sevkiyata bağla.
+     * POST /oms/{vendorId}/{shipmentID}/invoice-link  gövde {invoiceLink}
+     * Kaynak: developer.idefix.com/api/siparis-entegrasyonu/fatura-linki-gonderme
+     * Canlıda doğrulandı (15.12.2026): başarı HTTP 204, gövde boş.
+     * Hata kodları ve tekrar gönderim davranışı dokümanda yok, doğrulanmadı.
+     *
+     * @param array $fatura ['link'=>, 'numara'=>, 'tarih'=> ms epoch]
+     */
+    public function faturaLinkGonder($paketId, array $fatura)
+    {
+        if (!$paketId) {
+            return ['basarili' => false, 'hata' => 'Sevkiyat ID boş.'];
+        }
+
+        $sonuc = $this->istek('POST', $this->omsYolu(rawurlencode((string)$paketId) . '/invoice-link'),
+                              ['invoiceLink' => $fatura['link'] ?? ''], [], 'Fatura Linki Gönder', 'oms');
+
+        return ['basarili' => $sonuc['basarili'], 'hata' => $sonuc['hata']];
+    }
+
+    // =================================================================
     // İadeler — DOKÜMANDAN, canlı doğrulanmadı
     // =================================================================
 

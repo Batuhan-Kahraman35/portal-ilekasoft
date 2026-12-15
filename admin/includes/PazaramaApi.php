@@ -387,10 +387,46 @@ class PazaramaApi extends PazaryeriApi
     }
 
     // =================================================================
+    // Fatura bildirimi
+    // =================================================================
+
+    /** Doküman örneği .pdf uzantılı link verir; girişsiz sayfa .pdf adresiyle gönderilir */
+    public function faturaLinkPdfZorunlu()
+    {
+        return true;
+    }
+
+    /**
+     * Fatura linkini siparişe bağla (siparişin tüm kalemleri).
+     * POST /order/invoice-link  gövde {invoiceLink, orderid, deliveryCompanyId, trackingNumber}
+     * deliveryCompanyId ve trackingNumber null → siparişteki tüm ürünlere yüklenir.
+     * Kaynak: isortagim.pazarama.com/auth/integration/fatura-linki-guncelleme
+     * Canlıda doğrulandı (15.12.2026): HTTP 200, success=true, messageCode MER0.
+     *
+     * @param string $paketId Pazarama orderId (GUID); sipariş numarası DEĞİL
+     * @param array  $fatura  ['link'=>, 'numara'=>, 'tarih'=> ms epoch]
+     */
+    public function faturaLinkGonder($paketId, array $fatura)
+    {
+        if (!$paketId) {
+            return ['basarili' => false, 'hata' => 'Sipariş ID boş.'];
+        }
+
+        $sonuc = $this->pazaramaIstek('POST', '/order/invoice-link', [
+            'invoiceLink'       => $fatura['link'] ?? '',
+            'orderid'           => (string)$paketId,
+            'deliveryCompanyId' => null,
+            'trackingNumber'    => null
+        ], [], 'Fatura Linki Gönder');
+
+        return ['basarili' => $sonuc['basarili'], 'hata' => $sonuc['hata']];
+    }
+
+    // =================================================================
     // Desteklenmeyenler
     //
-    // İade, paket durumu (PUT /order/updateOrderStatus) ve fatura linki
-    // uçları belgeyle doğrulanmadan yazılmadı. tanim_Pazaryerleri
+    // İade ve paket durumu (PUT /order/updateOrderStatus) uçları
+    // belgeyle doğrulanmadan yazılmadı. tanim_Pazaryerleri
     // yetenek JSON'unda kapalıdır.
     // =================================================================
 }
