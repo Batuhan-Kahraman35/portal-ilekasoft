@@ -1457,6 +1457,13 @@ class FaturaKesim
             'numara'    => $s['Faturalar_FaturaNo'],
             'tarih'     => strtotime($s['FaturaGunu'] ?: date('Y-m-d')) * 1000,
             'siparisNo' => $s['PazaryeriSiparisleri_SiparisNo'] ?? '',
+            // Kalem kimliği isteyen pazaryeri için (PttAVM lineItemId)
+            'kalemIdler' => array_column($this->db->fetchAll("
+                SELECT PazaryeriSiparisKalemleri_DisId AS disId
+                FROM dbo.PazaryeriSiparisKalemleri
+                WHERE PazaryeriSiparisKalemleri_PazaryeriSiparisleri_id = ?
+                  AND PazaryeriSiparisKalemleri_Durum = 1 AND PazaryeriSiparisKalemleri_DisId IS NOT NULL
+            ", [(int)$siparisId]) ?: [], 'disId'),
         ]);
 
         $this->bildirimYaz($siparisId, $sonuc['basarili'], $sonuc['hata'] ?? '');

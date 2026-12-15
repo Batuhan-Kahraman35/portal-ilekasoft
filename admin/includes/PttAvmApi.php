@@ -357,9 +357,56 @@ class PttAvmApi extends PazaryeriApi
     }
 
     // =================================================================
+    // Fatura bildirimi
+    // =================================================================
+
+    /** Belge fatura adresinde .pdf / .html / .htm uzantısı ister; girişsiz sayfa .pdf adresiyle gönderilir */
+    public function faturaLinkPdfZorunlu()
+    {
+        return true;
+    }
+
+    /**
+     * Fatura linkini siparişe bağla.
+     * POST /orders/{orderId}/invoice  gövde {lineItemId: [..], content: null, url}
+     * lineItemId: siparişin tüm kalem kimlikleri (dizi). url verildiğinde content (Base64 PDF) gerekmez.
+     * Kaynak: developers.pttavm.com/tr/siparis-entegrasyonu/fatura-gonder
+     * {orderId} belgede tanımlanmamış; sipariş numarası (PTT-...) gönderilir.
+     * Canlıda doğrulandı (15.12.2026): HTTP 200, {"success":true,"error_Message":""}.
+     *
+     * @param string $paketId Sipariş numarası
+     * @param array  $fatura  ['link'=>, 'numara'=>, 'tarih'=> ms epoch, 'kalemIdler'=> lineItemId[]]
+     */
+    public function faturaLinkGonder($paketId, array $fatura)
+    {
+        if (!$paketId) {
+            return ['basarili' => false, 'hata' => 'Sipariş numarası boş.'];
+        }
+        $kalemler = array_values(array_filter(array_map('intval', $fatura['kalemIdler'] ?? [])));
+        if (!$kalemler) {
+            return ['basarili' => false, 'hata' => 'Siparişin kalem kimliği (lineItemId) yok.'];
+        }
+
+        $sonuc = $this->istek('POST', '/orders/' . rawurlencode((string)$paketId) . '/invoice', [
+            'lineItemId' => $kalemler,
+            'content'    => null,
+            'url'        => $fatura['link'] ?? ''
+        ], [], 'Fatura Linki Gönder');
+
+        // HTTP 200 + success=false hatadır
+        if ($sonuc['basarili'] && is_array($sonuc['veri'])
+            && array_key_exists('success', $sonuc['veri']) && !$sonuc['veri']['success']) {
+            $mesaj = $sonuc['veri']['error_Message'] ?? '';
+            return ['basarili' => false,
+                    'hata' => is_string($mesaj) && $mesaj !== '' ? 'PttAVM: ' . $mesaj : 'PttAVM faturayı kabul etmedi.'];
+        }
+        return ['basarili' => $sonuc['basarili'], 'hata' => $sonuc['hata']];
+    }
+
+    // =================================================================
     // Desteklenmeyenler
     //
-    // Fatura gönderme, kargo profili/bilgi listesi ve fiyat-stok güncelleme
+    // Kargo profili/bilgi listesi ve fiyat-stok güncelleme
     // uçları belgede var ancak bu sürümde yazılmadı. tanim_Pazaryerleri
     // yetenek JSON'unda kapalıdır.
     // =================================================================
