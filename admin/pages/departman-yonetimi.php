@@ -851,6 +851,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 loadBirimList();
                 loadBirimStats();
             });
+
+            // #birim ile gelindiyse Birimler sekmesini aç
+            if (window.location.hash === '#birim') {
+                bootstrap.Tab.getOrCreateInstance(document.getElementById('birim-tab')).show();
+            }
         });
         
         function loadStats() {

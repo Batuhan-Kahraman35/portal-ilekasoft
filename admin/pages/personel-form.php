@@ -317,13 +317,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $varsayilan_banka = !empty($_POST['varsayilan_banka']) ? intval($_POST['varsayilan_banka']) : 1;
             $durum = intval($_POST['durum'] ?? 1);
             
-            // Validasyon - Departman zorunlu
-            if (empty($departman_id)) {
-                throw new Exception($isAdmin
-                    ? 'Departman seçimi zorunludur'
-                    : 'Bu kaydin yetki departmani tanimli degil, yoneticinize basvurun');
+            // Validasyon - Çalıştığı departman zorunlu (boşsa personel puantajda listelenmez)
+            if (empty($calisma_departman_id)) {
+                throw new Exception('Çalıştığı Departman seçimi zorunludur');
             }
-            
+
+            // Validasyon - Puantaj hesabı için zorunlu alanlar
+            if (empty($ise_giris)) {
+                throw new Exception('İşe Giriş Tarihi zorunludur');
+            }
+            if (empty($puantaj_donem_id)) {
+                throw new Exception('Puantaj Dönemi seçimi zorunludur');
+            }
+            if ($maas === null) {
+                throw new Exception('Maaş alanı zorunludur');
+            }
+
             // Telefon validasyonu - 10 haneli olmalı (dolu ise)
             if (!empty($telefon) && strlen($telefon) !== 10) {
                 throw new Exception('Telefon numarası 10 haneli olmalıdır');
@@ -811,6 +820,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 <div class="row">
                                     <div class="col-md-6 mb-3">
                                         <label for="kullanici_firma_id" class="form-label">Firma</label>
+                                        <a href="/admin/firma-yonetimi" target="_blank" class="ms-1" title="Firma Yönetimi"><i class="bi bi-box-arrow-up-right"></i></a>
                                         <select class="form-select" id="kullanici_firma_id" name="firma_id">
                                             <option value="">Firma Seçiniz</option>
                                             <?php foreach ($firmalar as $f): ?>
@@ -822,6 +832,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                     </div>
                                     <div class="col-md-6 mb-3">
                                         <label for="kullanici_sube_id" class="form-label">Şube</label>
+                                        <a href="/admin/sube-yonetimi" target="_blank" class="ms-1" title="Şube Yönetimi"><i class="bi bi-box-arrow-up-right"></i></a>
                                         <select class="form-select" id="kullanici_sube_id" name="sube_id">
                                             <option value="">Şube Seçiniz</option>
                                             <?php foreach ($subeler as $sb): ?>
@@ -833,29 +844,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                     </div>
                                 </div>
                                 <div class="row">
-                                    <?php if ($isAdmin): ?>
                                     <div class="col-md-6 mb-3">
-                                        <label for="kullanici_departman_id" class="form-label">Departman <span class="text-danger">*</span></label>
-                                        <select class="form-select" id="kullanici_departman_id" name="departman_id" required>
+                                        <label for="kullanici_calisma_departman_id" class="form-label">Çalıştığı Departman <span class="text-danger">*</span></label>
+                                        <a href="/admin/departman-yonetimi" target="_blank" class="ms-1" title="Departman Yönetimi"><i class="bi bi-box-arrow-up-right"></i></a>
+                                        <select class="form-select" id="kullanici_calisma_departman_id" name="calisma_departman_id" required>
                                             <option value="">Departman Seçiniz</option>
                                             <?php foreach ($departmanlar as $d): ?>
-                                            <option value="<?= $d['departman_id'] ?>" <?= ($kullanici['kullanici_departman_id'] ?? '') == $d['departman_id'] ? 'selected' : '' ?>>
+                                            <option value="<?= $d['departman_id'] ?>" <?= ($kullanici['kullanici_calisma_departman_id'] ?? '') == $d['departman_id'] ? 'selected' : '' ?>>
                                                 <?= htmlspecialchars($d['departman_adi']) ?>
                                             </option>
                                             <?php endforeach; ?>
                                         </select>
-                                        <small class="text-muted">Yetkilendirme departmani. Menu ve sayfa yetkileri bu alana gore belirlenir.</small>
+                                        <small class="text-muted">Personelin fiilen çalıştığı departman. Yetkilendirme departmanı Güvenlik bölümündedir.</small>
                                     </div>
-                                    <?php elseif ($editMode): ?>
-                                    <div class="col-md-6 mb-3">
-                                        <label class="form-label">Departman</label>
-                                        <input type="text" class="form-control" readonly
-                                               value="<?= htmlspecialchars($mevcutDepartmanAdi ?: 'Tanimli degil') ?>">
-                                        <small class="text-muted">Yetkilendirme departmani yalnizca yonetici tarafindan degistirilebilir.</small>
-                                    </div>
-                                    <?php endif; ?>
                                     <div class="col-md-6 mb-3">
                                         <label for="kullanici_birim_id" class="form-label">Birim</label>
+                                        <a href="/admin/departman-yonetimi#birim" target="_blank" class="ms-1" title="Birim Yönetimi"><i class="bi bi-box-arrow-up-right"></i></a>
                                         <select class="form-select" id="kullanici_birim_id" name="birim_id">
                                             <option value="">Birim Seçiniz</option>
                                             <?php foreach ($birimler as $b): ?>
@@ -867,18 +871,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                     </div>
                                 </div>
                                 <div class="row">
-                                    <div class="col-md-6 mb-3">
-                                        <label for="kullanici_calisma_departman_id" class="form-label">Çalıştığı Departman</label>
-                                        <select class="form-select" id="kullanici_calisma_departman_id" name="calisma_departman_id">
-                                            <option value="">Departman Seçiniz</option>
-                                            <?php foreach ($departmanlar as $d): ?>
-                                            <option value="<?= $d['departman_id'] ?>" <?= ($kullanici['kullanici_calisma_departman_id'] ?? '') == $d['departman_id'] ? 'selected' : '' ?>>
-                                                <?= htmlspecialchars($d['departman_adi']) ?>
-                                            </option>
-                                            <?php endforeach; ?>
-                                        </select>
-                                        <small class="text-muted">Personelin fiilen çalıştığı departman. Üstteki Departman alanı yetkilendirme içindir.</small>
-                                    </div>
                                     <div class="col-md-6 mb-3">
                                         <label for="kullanici_ust_id" class="form-label">Üst Yönetici</label>
                                         <select class="form-select" id="kullanici_ust_id" name="ust_id">
@@ -894,8 +886,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 </div>
                                 <div class="row">
                                     <div class="col-md-6 mb-3">
-                                        <label for="kullanici_ise_giris_tarihi" class="form-label">İşe Giriş Tarihi</label>
-                                        <input type="date" class="form-control" id="kullanici_ise_giris_tarihi" name="ise_giris_tarihi" min="1900-01-01" max="2100-12-31"
+                                        <label for="kullanici_ise_giris_tarihi" class="form-label">İşe Giriş Tarihi <span class="text-danger">*</span></label>
+                                        <input type="date" class="form-control" id="kullanici_ise_giris_tarihi" name="ise_giris_tarihi" min="1900-01-01" max="2100-12-31" required
                                                value="<?= htmlspecialchars($kullanici['kullanici_ise_giris_tarihi'] ?? '') ?>">
                                     </div>
                                     <div class="col-md-6 mb-3">
@@ -917,8 +909,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                         </select>
                                     </div>
                                     <div class="col-md-6 mb-3">
-                                        <label for="kullanici_puantaj_donem_id" class="form-label">Puantaj Dönemi</label>
-                                        <select class="form-select" id="kullanici_puantaj_donem_id" name="puantaj_donem_id">
+                                        <label for="kullanici_puantaj_donem_id" class="form-label">Puantaj Dönemi <span class="text-danger">*</span></label>
+                                        <a href="/admin/personel-puantaj-donem" target="_blank" class="ms-1" title="Puantaj Dönemleri"><i class="bi bi-box-arrow-up-right"></i></a>
+                                        <select class="form-select" id="kullanici_puantaj_donem_id" name="puantaj_donem_id" required>
                                             <option value="">Dönem Seçiniz</option>
                                             <?php foreach ($puantajDonemler as $p): ?>
                                             <option value="<?= $p['donem_id'] ?>" <?= ($kullanici['kullanici_puantaj_donem_id'] ?? '') == $p['donem_id'] ? 'selected' : '' ?>>
@@ -930,8 +923,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 </div>
                                 <div class="row">
                                     <div class="col-md-6 mb-3">
-                                        <label for="kullanici_maas" class="form-label">Maaş (₺)</label>
-                                        <input type="text" inputmode="decimal" class="form-control" id="kullanici_maas" name="maas" 
+                                        <label for="kullanici_maas" class="form-label">Maaş (₺) <span class="text-danger">*</span></label>
+                                        <input type="text" inputmode="decimal" class="form-control" id="kullanici_maas" name="maas" required
                                                placeholder="0,00"
                                                value="<?= isset($kullanici['kullanici_maas']) && $kullanici['kullanici_maas'] !== null ? htmlspecialchars(number_format((float)$kullanici['kullanici_maas'], 2, ',', '')) : '' ?>">
                                         <small class="form-text text-muted">Örnek giriş: 28075,50</small>
@@ -945,6 +938,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 <div class="row">
                                     <div class="col-md-12 mb-3">
                                         <label for="kullanici_varsayilan_banka" class="form-label">Varsayılan Banka</label>
+                                        <a href="/admin/banka-iban-yonetimi#tanimlar" target="_blank" class="ms-1" title="Banka Tanımları"><i class="bi bi-box-arrow-up-right"></i></a>
                                         <select class="form-select" id="kullanici_varsayilan_banka" name="varsayilan_banka">
                                             <option value="">Banka Seçiniz</option>
                                             <?php foreach ($bankaListesi as $b): ?>
@@ -959,6 +953,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 <div class="row">
                                     <div class="col-md-6 mb-3">
                                         <label for="kullanici_banka_id" class="form-label">Banka</label>
+                                        <a href="/admin/banka-iban-yonetimi#tanimlar" target="_blank" class="ms-1" title="Banka Tanımları"><i class="bi bi-box-arrow-up-right"></i></a>
                                         <select class="form-select" id="kullanici_banka_id" name="banka_id">
                                             <option value="">Banka Seçiniz</option>
                                             <?php foreach ($bankaListesi as $b): ?>
@@ -980,6 +975,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 <div class="row">
                                     <div class="col-md-6 mb-3">
                                         <label for="kullanici_banka_id_2" class="form-label">2. Banka</label>
+                                        <a href="/admin/banka-iban-yonetimi#tanimlar" target="_blank" class="ms-1" title="Banka Tanımları"><i class="bi bi-box-arrow-up-right"></i></a>
                                         <select class="form-select" id="kullanici_banka_id_2" name="banka_id_2">
                                             <option value="">Banka Seçiniz</option>
                                             <?php foreach ($bankaListesi as $b): ?>
@@ -1001,6 +997,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 <div class="row">
                                     <div class="col-md-6 mb-3">
                                         <label for="kullanici_banka_id_3" class="form-label">3. Banka</label>
+                                        <a href="/admin/banka-iban-yonetimi#tanimlar" target="_blank" class="ms-1" title="Banka Tanımları"><i class="bi bi-box-arrow-up-right"></i></a>
                                         <select class="form-select" id="kullanici_banka_id_3" name="banka_id_3">
                                             <option value="">Banka Seçiniz</option>
                                             <?php foreach ($bankaListesi as $b): ?>
@@ -1058,6 +1055,31 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                     <input type="hidden" name="durum" value="1">
                                     <?php endif; ?>
                                 </div>
+                                <?php if ($isAdmin): ?>
+                                <div class="row">
+                                    <div class="col-md-6 mb-3">
+                                        <label for="kullanici_departman_id" class="form-label">Yetkilendirme Departmanı</label>
+                                        <select class="form-select" id="kullanici_departman_id" name="departman_id">
+                                            <option value="">Departman Seçiniz</option>
+                                            <?php foreach ($departmanlar as $d): ?>
+                                            <option value="<?= $d['departman_id'] ?>" <?= ($kullanici['kullanici_departman_id'] ?? '') == $d['departman_id'] ? 'selected' : '' ?>>
+                                                <?= htmlspecialchars($d['departman_adi']) ?>
+                                            </option>
+                                            <?php endforeach; ?>
+                                        </select>
+                                        <small class="text-muted">Yetkilendirme departmani. Menu ve sayfa yetkileri bu alana gore belirlenir.</small>
+                                    </div>
+                                </div>
+                                <?php elseif ($editMode): ?>
+                                <div class="row">
+                                    <div class="col-md-6 mb-3">
+                                        <label class="form-label">Yetkilendirme Departmanı</label>
+                                        <input type="text" class="form-control" readonly
+                                               value="<?= htmlspecialchars($mevcutDepartmanAdi ?: 'Tanimli degil') ?>">
+                                        <small class="text-muted">Yetkilendirme departmani yalnizca yonetici tarafindan degistirilebilir.</small>
+                                    </div>
+                                </div>
+                                <?php endif; ?>
                                 
                             </div>
                             <?php if ($editMode): ?>

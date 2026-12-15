@@ -1414,6 +1414,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 });
             }
         });
+
+        // #tanimlar ile gelindiyse Banka Tanımları sekmesini aç
+        $(function() {
+            if (window.location.hash === '#tanimlar') {
+                bootstrap.Tab.getOrCreateInstance(document.getElementById('tanimlar-tab')).show();
+            }
+        });
     </script>
 </body>
 </html>
