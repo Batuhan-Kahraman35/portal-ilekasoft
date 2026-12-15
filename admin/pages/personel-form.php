@@ -245,7 +245,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $ad = trim($_POST['ad'] ?? '');
             $soyad = trim($_POST['soyad'] ?? '');
             $telefon = telefon10Hane($_POST['telefon'] ?? '');
-            $telefon_2 = telefon10Hane($_POST['telefon_2'] ?? '');
             $firma_id = !empty($_POST['firma_id']) ? intval($_POST['firma_id']) : null;
             $sube_id = !empty($_POST['sube_id']) ? intval($_POST['sube_id']) : null;
             $departman_id = !empty($_POST['departman_id']) ? intval($_POST['departman_id']) : null;
@@ -336,9 +335,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             // Telefon validasyonu - 10 haneli olmalı (dolu ise)
             if (!empty($telefon) && strlen($telefon) !== 10) {
                 throw new Exception('Telefon numarası 10 haneli olmalıdır');
-            }
-            if (!empty($telefon_2) && strlen($telefon_2) !== 10) {
-                throw new Exception('Telefon İş numarası 10 haneli olmalıdır');
             }
             
             // Validasyon - Email opsiyonel
@@ -490,7 +486,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'kullanici_ad' => $ad,
                     'kullanici_soyad' => $soyad,
                     'kullanici_telefon' => $telefon ?: null,
-                    'kullanici_telefon_2' => $telefon_2 ?: null,
                     'kullanici_firma_id' => $firma_id,
                     'kullanici_sube_id' => $sube_id,
                     'kullanici_departman_id' => $departman_id,
@@ -600,7 +595,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'kullanici_ad' => $ad,
                     'kullanici_soyad' => $soyad,
                     'kullanici_telefon' => $telefon ?: null,
-                    'kullanici_telefon_2' => $telefon_2 ?: null,
                     'kullanici_durum' => $durum,
                     'kullanici_firma_id' => $firma_id,
                     'kullanici_sube_id' => $sube_id,
@@ -792,18 +786,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                     </div>
                                 </div>
                                 <div class="row">
-                                    <div class="col-md-3 mb-3">
+                                    <div class="col-md-6 mb-3">
                                         <label for="kullanici_telefon" class="form-label">Telefon</label>
-                                        <input type="text" class="form-control telefon-mask" id="kullanici_telefon" name="telefon" 
+                                        <input type="text" class="form-control telefon-mask" id="kullanici_telefon" name="telefon"
                                                placeholder="5XX XXX XX XX" maxlength="20"
                                                value="<?= htmlspecialchars(telefon10Hane($kullanici['kullanici_telefon'] ?? '')) ?>">
-                                        <div class="form-text">Sadece 10 haneli numara</div>
-                                    </div>
-                                    <div class="col-md-3 mb-3">
-                                        <label for="kullanici_telefon_2" class="form-label">Telefon İş</label>
-                                        <input type="text" class="form-control telefon-mask" id="kullanici_telefon_2" name="telefon_2" 
-                                               placeholder="5XX XXX XX XX" maxlength="20"
-                                               value="<?= htmlspecialchars(telefon10Hane($kullanici['kullanici_telefon_2'] ?? '')) ?>">
                                         <div class="form-text">Sadece 10 haneli numara</div>
                                     </div>
                                     <div class="col-md-6 mb-3">
