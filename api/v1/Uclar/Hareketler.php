@@ -11,6 +11,16 @@ $db          = Database::getInstance();
 $kapsam      = Kimlik::kapsamJoin($istemci);
 $hareketTipi = Kimlik::hareketTipiKosulu($istemci);
 
+// Gizleme kurallari (banka-hesap-hareketleri.php > Gizleme Kurallari): listede ve tekil/dekont isteginde donmez
+$gizleme = " AND NOT EXISTS (
+    SELECT 1 FROM banka_HareketGizleme g
+    WHERE g.Durum = 1
+      AND h.banka_HesapHareketleriName LIKE REPLACE(g.banka_HareketGizleme_Desen, '*', '%')
+      AND h.banka_HesapHareketleriDateTime >= g.banka_HareketGizleme_Baslangic
+      AND (g.banka_HareketGizleme_Bitis IS NULL
+           OR h.banka_HesapHareketleriDateTime < DATEADD(DAY, 1, g.banka_HareketGizleme_Bitis))
+)";
+
 $hareketId = isset($parcalar[1]) && ctype_digit($parcalar[1]) ? (int) $parcalar[1] : null;
 $altKaynak = $parcalar[2] ?? null;
 
@@ -86,7 +96,7 @@ if ($hareketId !== null) {
     $params   = array_merge($params, $hareketTipi['params']);
 
     $satir = $db->fetchOne(
-        $secim . $kaynaklar . " WHERE h.banka_HesapHareketleriID = ?" . $hareketTipi['sql'],
+        $secim . $kaynaklar . " WHERE h.banka_HesapHareketleriID = ?" . $hareketTipi['sql'] . $gizleme,
         $params
     );
 
@@ -142,7 +152,7 @@ if ($hareketId !== null) {
 // ---------------------------------------------------------------
 // Yetki kisiti istemci filtresinden once uygulanir; istemci kendi kapsamini genisletemez.
 $params = array_merge($kapsam['params'], $hareketTipi['params']);
-$kosul  = " WHERE 1 = 1" . $hareketTipi['sql'];
+$kosul  = " WHERE 1 = 1" . $hareketTipi['sql'] . $gizleme;
 
 $tamsayiFiltre = [
     'firma_id' => 'bh.bankaHesap_firma_id',

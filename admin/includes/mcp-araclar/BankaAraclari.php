@@ -165,6 +165,15 @@ class McpBankaHareketAra extends McpArac
             $w .= " AND (h.banka_HesapHareketleriName LIKE ? OR h.banka_HesapHareketleriDescription LIKE ? OR h.VknOrTc LIKE ? OR h.ReceiptNo LIKE ?)";
             array_push($p, "%{$ifade}%", "%{$ifade}%", "%{$ifade}%", "%{$ifade}%");
         }
+        // Gizleme kuralları (banka-hesap-hareketleri.php > Gizleme Kuralları): özet ve listede yer almaz
+        $w .= " AND NOT EXISTS (
+                    SELECT 1 FROM banka_HareketGizleme g
+                    WHERE g.Durum = 1
+                      AND h.banka_HesapHareketleriName LIKE REPLACE(g.banka_HareketGizleme_Desen, '*', '%')
+                      AND h.banka_HesapHareketleriDateTime >= g.banka_HareketGizleme_Baslangic
+                      AND (g.banka_HareketGizleme_Bitis IS NULL
+                           OR h.banka_HesapHareketleriDateTime < DATEADD(DAY, 1, g.banka_HareketGizleme_Bitis))
+                )";
 
         $from = "FROM banka_HesapHareketleri h
                  INNER JOIN banka_Hesap bh ON bh.bankaHesap_id = h.banka_HesapId
