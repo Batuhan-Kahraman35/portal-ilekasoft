@@ -287,6 +287,15 @@ try {
           AND LTRIM(RTRIM(h.banka_HesapHareketleriName)) != '-'
           AND h.banka_HesapHareketleriName NOT LIKE '%ÖRNEK%'
           AND h.banka_HesapHareketleriAddedDateTime >= DATEADD(MINUTE, -$windowMinutes, GETDATE())
+          -- Gizleme kuralları (banka-hesap-hareketleri.php > Gizleme Kuralları)
+          AND NOT EXISTS (
+              SELECT 1 FROM banka_HareketGizleme g
+              WHERE g.Durum = 1
+                AND h.banka_HesapHareketleriName LIKE REPLACE(g.banka_HareketGizleme_Desen, '*', '%')
+                AND h.banka_HesapHareketleriDateTime >= g.banka_HareketGizleme_Baslangic
+                AND (g.banka_HareketGizleme_Bitis IS NULL
+                     OR h.banka_HesapHareketleriDateTime < DATEADD(DAY, 1, g.banka_HareketGizleme_Bitis))
+          )
         ORDER BY h.banka_HesapHareketleriAddedDateTime DESC
     ");
     

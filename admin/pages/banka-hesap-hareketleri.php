@@ -53,6 +53,17 @@ if ($firmaKisitliMi) {
     }
 }
 
+// Gizleme kuralları: İsim/Unvan deseni + tarih aralığına uyan hareketler listelenmez
+// (aynı koşul BankaWhatsappBildirim.php cron'unda da uygulanır)
+$gizlemeSql = " AND NOT EXISTS (
+    SELECT 1 FROM banka_HareketGizleme g
+    WHERE g.Durum = 1
+      AND h.banka_HesapHareketleriName LIKE REPLACE(g.banka_HareketGizleme_Desen, '*', '%')
+      AND h.banka_HesapHareketleriDateTime >= g.banka_HareketGizleme_Baslangic
+      AND (g.banka_HareketGizleme_Bitis IS NULL
+           OR h.banka_HesapHareketleriDateTime < DATEADD(DAY, 1, g.banka_HareketGizleme_Bitis))
+)";
+
 // Mevcut sayfanın bilgilerini al
 $pageInfo = $db->fetchOne("
     SELECT
@@ -125,7 +136,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 // Firma kısıtı ile ortak FROM/WHERE bloğu
                 $statsFrom = "FROM banka_HesapHareketleri h
                               LEFT JOIN banka_Hesap bh ON h.banka_HesapId = bh.bankaHesap_id
-                              WHERE 1=1" . $firmaKisitSql;
+                              WHERE 1=1" . $firmaKisitSql . $gizlemeSql;
 
                 $sayiSorgu = function($ekWhere = '') use ($db, $statsFrom, $firmaKisitParams) {
                     return $db->fetchOne("SELECT COUNT(*) as sayi $statsFrom $ekWhere", $firmaKisitParams)['sayi'] ?? 0;
@@ -189,7 +200,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 LEFT JOIN banka_Hesap bh ON h.banka_HesapId = bh.bankaHesap_id
                 LEFT JOIN bankalar b ON bh.bankaHesap_banka_id = b.banka_id
                 LEFT JOIN Firmalar f ON bh.bankaHesap_firma_id = f.firma_id
-                WHERE 1=1";
+                WHERE 1=1" . $gizlemeSql;
                 $params = [];
 
                 // YETKİ: Firma bazlı kısıtlama (kullanıcının şubesine bağlı firma)
@@ -267,7 +278,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 // Hiçbir filtre yoksa sadece son 25 kaydı getir
                 $hasFilter = $startDate || $endDate || $search || $iban || $borcAlacak || $currencyType || $isCost !== '' || $bankaId || $firmaId || $hesapNo;
                 if (!$hasFilter) {
-                    $sql = str_replace('SELECT ', 'SELECT TOP 25 ', $sql);
+                    $sql = preg_replace('/SELECT /', 'SELECT TOP 25 ', $sql, 1);
                 }
                 
                 $data = $db->fetchAll($sql, $params);
@@ -371,7 +382,79 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 ");
                 echo json_encode(['success' => true, 'data' => $ibanlar]);
                 break;
-                
+
+            case 'gizleme_list':
+            case 'gizleme_save':
+            case 'gizleme_durum':
+                // Gizleme kuralları yalnız admin
+                if (empty($pagePermissions['is_admin'])) {
+                    echo json_encode(['success' => false, 'message' => 'Bu işlem için yetkiniz yok!']);
+                    break;
+                }
+
+                if ($action === 'gizleme_list') {
+                    $kurallar = $db->fetchAll("
+                        SELECT banka_HareketGizleme_id, banka_HareketGizleme_Desen,
+                            CONVERT(VARCHAR(10), banka_HareketGizleme_Baslangic, 120) AS banka_HareketGizleme_Baslangic,
+                            CONVERT(VARCHAR(10), banka_HareketGizleme_Bitis, 120) AS banka_HareketGizleme_Bitis,
+                            banka_HareketGizleme_Aciklama, Durum
+                        FROM banka_HareketGizleme
+                        ORDER BY Durum DESC, banka_HareketGizleme_Baslangic DESC
+                    ");
+                    echo json_encode(['success' => true, 'data' => $kurallar]);
+                    break;
+                }
+
+                if ($action === 'gizleme_durum') {
+                    $db->update('banka_HareketGizleme', [
+                        'Durum' => (int)($_POST['durum'] ?? 0) === 1 ? 1 : 0,
+                        'GuncelleyenKullanici' => $user['kullanici_id'],
+                        'GuncellemeTarihi' => date('Y-m-d H:i:s')
+                    ], ['banka_HareketGizleme_id' => (int)($_POST['id'] ?? 0)]);
+                    echo json_encode(['success' => true, 'message' => 'Kural durumu güncellendi!']);
+                    break;
+                }
+
+                // gizleme_save
+                $gId = (int)($_POST['id'] ?? 0);
+                $desen = trim($_POST['desen'] ?? '');
+                $baslangic = $_POST['baslangic'] ?? '';
+                $bitis = $_POST['bitis'] ?? '';
+
+                if ($desen === '' || trim($desen, '*% ') === '') {
+                    echo json_encode(['success' => false, 'message' => 'İsim/Unvan deseni boş veya yalnız joker olamaz.']);
+                    break;
+                }
+                if (!$baslangic) {
+                    echo json_encode(['success' => false, 'message' => 'Başlangıç tarihi zorunludur.']);
+                    break;
+                }
+                if ($bitis && $bitis < $baslangic) {
+                    echo json_encode(['success' => false, 'message' => 'Bitiş tarihi başlangıçtan önce olamaz.']);
+                    break;
+                }
+
+                $gData = [
+                    'banka_HareketGizleme_Desen' => $desen,
+                    'banka_HareketGizleme_Baslangic' => $baslangic,
+                    'banka_HareketGizleme_Bitis' => $bitis ?: null,
+                    'banka_HareketGizleme_Aciklama' => trim($_POST['aciklama'] ?? '') ?: null
+                ];
+
+                if ($gId > 0) {
+                    $gData['GuncelleyenKullanici'] = $user['kullanici_id'];
+                    $gData['GuncellemeTarihi'] = date('Y-m-d H:i:s');
+                    $db->update('banka_HareketGizleme', $gData, ['banka_HareketGizleme_id' => $gId]);
+                    echo json_encode(['success' => true, 'message' => 'Kural güncellendi!']);
+                } else {
+                    $gData['OlusturanKullanici'] = $user['kullanici_id'];
+                    $gData['OlusturmaTarihi'] = date('Y-m-d H:i:s');
+                    $gData['Durum'] = 1;
+                    $db->insert('banka_HareketGizleme', $gData);
+                    echo json_encode(['success' => true, 'message' => 'Kural eklendi!']);
+                }
+                break;
+
             default:
                 echo json_encode(['success' => false, 'message' => 'Geçersiz işlem!']);
         }
@@ -600,7 +683,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 <i class="bi bi-bank"></i> Hesap Hareketleri
                             </h3>
                             <div class="card-tools">
-                                
+                                <?php if (!empty($pagePermissions['is_admin'])): ?>
+                                <button type="button" class="btn btn-sm btn-outline-secondary" id="btnGizleme" title="Belirli unvanların hareketlerini listeden ve WhatsApp bildiriminden gizle">
+                                    <i class="bi bi-eye-slash"></i> Gizleme Kuralları
+                                </button>
+                                <?php endif; ?>
                             </div>
                         </div>
                         <div class="card-body">
@@ -738,6 +825,68 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             </div>
         </div>
     </div>
+
+    <?php if (!empty($pagePermissions['is_admin'])): ?>
+    <!-- Gizleme Kuralları Modal (yalnız admin) -->
+    <div class="modal fade" id="gizlemeModal" tabindex="-1">
+        <div class="modal-dialog modal-lg">
+            <div class="modal-content">
+                <div class="modal-header bg-secondary text-white">
+                    <h5 class="modal-title"><i class="bi bi-eye-slash"></i> Gizleme Kuralları</h5>
+                    <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+                </div>
+                <div class="modal-body">
+                    <form id="gizlemeForm" class="border rounded p-3 mb-3 bg-body-tertiary">
+                        <input type="hidden" name="id" id="gizleme_id">
+                        <div class="row g-2">
+                            <div class="col-md-5">
+                                <label class="form-label">İsim/Unvan <span class="text-danger">*</span></label>
+                                <input type="text" class="form-control" name="desen" id="gizleme_desen" required placeholder="*KONASİS*">
+                            </div>
+                            <div class="col-md-3">
+                                <label class="form-label">Başlangıç <span class="text-danger">*</span></label>
+                                <input type="date" class="form-control" name="baslangic" id="gizleme_baslangic" required>
+                            </div>
+                            <div class="col-md-3">
+                                <label class="form-label">Bitiş</label>
+                                <input type="date" class="form-control" name="bitis" id="gizleme_bitis">
+                            </div>
+                            <div class="col-md-12">
+                                <label class="form-label">Açıklama</label>
+                                <input type="text" class="form-control" name="aciklama" id="gizleme_aciklama" maxlength="500">
+                            </div>
+                            <div class="col-md-12">
+                                <small class="text-muted d-block mb-2">
+                                    <code>*</code> joker karakterdir (<code>*KONASİS*</code> = içinde geçen). Türkçe harflere dikkat:
+                                    <code>KONASIS</code> (noktasız I), <code>KONASİS</code> ile eşleşmez; küçük harf <code>konasis</code> eşleşir.
+                                    Bitiş boş bırakılırsa girilene kadar gizli kalır. Gizlenen hareketler listede görünmez, WhatsApp ile bildirilmez.
+                                </small>
+                                <button type="submit" class="btn btn-primary btn-sm"><i class="bi bi-save"></i> Kaydet</button>
+                                <button type="button" class="btn btn-secondary btn-sm" id="gizlemeFormTemizle"><i class="bi bi-x-circle"></i> Temizle</button>
+                            </div>
+                        </div>
+                    </form>
+                    <table class="table table-sm table-bordered table-hover mb-0">
+                        <thead>
+                            <tr>
+                                <th>İsim/Unvan</th>
+                                <th>Başlangıç</th>
+                                <th>Bitiş</th>
+                                <th>Açıklama</th>
+                                <th class="text-center">Aktif</th>
+                                <th></th>
+                            </tr>
+                        </thead>
+                        <tbody id="gizlemeListe"></tbody>
+                    </table>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Kapat</button>
+                </div>
+            </div>
+        </div>
+    </div>
+    <?php endif; ?>
 
     <!-- Scripts -->
     <?php include __DIR__ . '/../includes/scripts.php'; ?>
@@ -1187,6 +1336,97 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 showToast('Filtreler temizlendi', 'info');
             });
         });
+
+        <?php if (!empty($pagePermissions['is_admin'])): ?>
+        // Gizleme kuralları (yalnız admin)
+        (function() {
+            const gizlemeModal = new bootstrap.Modal(document.getElementById('gizlemeModal'));
+            let kurallar = [];
+            const esc = s => $('<div>').text(s ?? '').html();
+            const trTarih = s => s ? s.split('-').reverse().join('.') : '';
+
+            function formTemizle() {
+                $('#gizlemeForm')[0].reset();
+                $('#gizleme_id').val('');
+            }
+
+            function listeYukle() {
+                $.post('', { action: 'gizleme_list' }, function(r) {
+                    if (!r.success) { showToast(r.message, 'error'); return; }
+                    kurallar = r.data || [];
+                    if (!kurallar.length) {
+                        $('#gizlemeListe').html('<tr><td colspan="6" class="text-center text-muted">Kural yok</td></tr>');
+                        return;
+                    }
+                    $('#gizlemeListe').html(kurallar.map(k => `
+                        <tr>
+                            <td><code>${esc(k.banka_HareketGizleme_Desen)}</code></td>
+                            <td>${trTarih(k.banka_HareketGizleme_Baslangic)}</td>
+                            <td>${k.banka_HareketGizleme_Bitis ? trTarih(k.banka_HareketGizleme_Bitis) : '<span class="text-muted">Süresiz</span>'}</td>
+                            <td>${esc(k.banka_HareketGizleme_Aciklama)}</td>
+                            <td>
+                                <div class="form-check form-switch d-flex justify-content-center">
+                                    <input class="form-check-input gizleme-durum" type="checkbox" role="switch" id="gizleme_durum_${k.banka_HareketGizleme_id}" data-id="${k.banka_HareketGizleme_id}" value="1" ${k.Durum == 1 ? 'checked' : ''}>
+                                    <label class="form-check-label" for="gizleme_durum_${k.banka_HareketGizleme_id}"></label>
+                                </div>
+                            </td>
+                            <td class="text-center">
+                                <button type="button" class="btn btn-warning btn-sm gizleme-duzenle" data-id="${k.banka_HareketGizleme_id}" title="Düzenle"><i class="bi bi-pencil"></i></button>
+                            </td>
+                        </tr>`).join(''));
+                });
+            }
+
+            function hareketleriYenile() {
+                table.ajax.reload();
+                loadStats();
+            }
+
+            $('#btnGizleme').on('click', function() {
+                formTemizle();
+                listeYukle();
+                gizlemeModal.show();
+            });
+
+            $('#gizlemeFormTemizle').on('click', formTemizle);
+
+            $('#gizlemeForm').on('submit', function(e) {
+                e.preventDefault();
+                $.post('', $(this).serialize() + '&action=gizleme_save', function(r) {
+                    if (r.success) {
+                        showToast(r.message, 'success');
+                        formTemizle();
+                        listeYukle();
+                        hareketleriYenile();
+                    } else {
+                        showToast(r.message, 'error');
+                    }
+                });
+            });
+
+            $('#gizlemeListe').on('click', '.gizleme-duzenle', function() {
+                const k = kurallar.find(x => x.banka_HareketGizleme_id == $(this).data('id'));
+                if (!k) return;
+                $('#gizleme_id').val(k.banka_HareketGizleme_id);
+                $('#gizleme_desen').val(k.banka_HareketGizleme_Desen);
+                $('#gizleme_baslangic').val(k.banka_HareketGizleme_Baslangic);
+                $('#gizleme_bitis').val(k.banka_HareketGizleme_Bitis || '');
+                $('#gizleme_aciklama').val(k.banka_HareketGizleme_Aciklama || '');
+            });
+
+            $('#gizlemeListe').on('change', '.gizleme-durum', function() {
+                $.post('', { action: 'gizleme_durum', id: $(this).data('id'), durum: this.checked ? 1 : 0 }, function(r) {
+                    if (r.success) {
+                        showToast(r.message, 'success');
+                        hareketleriYenile();
+                    } else {
+                        showToast(r.message, 'error');
+                        listeYukle();
+                    }
+                });
+            });
+        })();
+        <?php endif; ?>
     </script>
 </body>
 </html>
