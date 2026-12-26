@@ -334,7 +334,8 @@ class ZiraatService extends BaseBankaService
             // Son senkron tarihini al (yoksa 7 gün önce)
             $sonSenkron = $this->getSonSenkronTarihi($hesapId);
             $baslangic = $sonSenkron ?? date('Y-m-d', strtotime('-7 days'));
-            $bitis = date('Y-m-d');
+            // Ziraat tatil günü hareketlerini sonraki iş gününün tarihiyle döndürür; bitiş ileri alınır (uzun bayramlar dahil)
+            $bitis = date('Y-m-d', strtotime('+10 days'));
             
             // Hareketleri çek
             $result = $this->getHareketler($hesapId, $baslangic, $bitis);

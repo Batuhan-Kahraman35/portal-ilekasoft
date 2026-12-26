@@ -104,15 +104,29 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             // Maaş filtreleri
             $maasMin = $_POST['maas_min'] ?? '';
             $maasMax = $_POST['maas_max'] ?? '';
-            
+
             if ($maasMin !== '') {
                 $whereConditions[] = "k.kullanici_maas >= ?";
                 $params[] = intval($maasMin);
             }
-            
+
             if ($maasMax !== '') {
                 $whereConditions[] = "k.kullanici_maas <= ?";
                 $params[] = intval($maasMax);
+            }
+
+            // Kalan yıllık izin filtreleri (dbo.fn_Personel_YillikIzin)
+            $izinKalanMin = $_POST['izin_kalan_min'] ?? '';
+            $izinKalanMax = $_POST['izin_kalan_max'] ?? '';
+
+            if ($izinKalanMin !== '') {
+                $whereConditions[] = "iz.izin_kalan >= ?";
+                $params[] = floatval($izinKalanMin);
+            }
+
+            if ($izinKalanMax !== '') {
+                $whereConditions[] = "iz.izin_kalan <= ?";
+                $params[] = floatval($izinKalanMax);
             }
 
             $whereClause = implode(" AND ", $whereConditions) . $firmaKisitSql;
@@ -147,6 +161,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     b.banka_adi,
                     h.bankaHesap_iban,
                     h.bankaHesap_no,
+                    iz.izin_kalan,
                     CONVERT(VARCHAR(19), k.kullanici_olusturma_tarihi, 120) as kullanici_olusturma_tarihi,
                     CONVERT(VARCHAR(19), k.kullanici_son_giris_tarihi, 120) as kullanici_son_giris_tarihi
                 FROM kullanicilar k
@@ -156,10 +171,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 LEFT JOIN tanim_personel_puantaj_donem p ON k.kullanici_puantaj_donem_id = p.donem_id
                 LEFT JOIN Banka_Hesap h ON k.kullanici_banka_id = h.bankaHesap_id
                 LEFT JOIN bankalar b ON h.bankaHesap_banka_id = b.banka_id
+                OUTER APPLY dbo.fn_Personel_YillikIzin(k.kullanici_id, CAST(GETDATE() AS DATE)) iz
                 WHERE $whereClause
                 ORDER BY k.kullanici_ad, k.kullanici_soyad
             ", $params);
-            
+
             echo json_encode(['success' => true, 'data' => $kullanicilar]);
             exit;
         }
@@ -1168,7 +1184,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                         <label class="form-label">Max Maaş (₺)</label>
                                         <input type="number" class="form-control" name="maas_max" id="filter_maas_max" placeholder="100000" min="0">
                                     </div>
-                                    
+
+                                    <!-- Kalan Yıllık İzin Aralığı -->
+                                    <div class="col-md-2">
+                                        <label class="form-label">Min Kalan İzin (gün)</label>
+                                        <input type="number" class="form-control" name="izin_kalan_min" id="filter_izin_kalan_min" placeholder="0" step="0.5">
+                                    </div>
+                                    <div class="col-md-2">
+                                        <label class="form-label">Max Kalan İzin (gün)</label>
+                                        <input type="number" class="form-control" name="izin_kalan_max" id="filter_izin_kalan_max" placeholder="30" step="0.5">
+                                    </div>
+
                                     <!-- Butonlar -->
                                     <div class="col-md-12">
                                         <button type="submit" class="btn btn-primary">
@@ -1218,6 +1244,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                         <th>Banka</th>
                                         <th>Maaş</th>
                                         <th>İşe Giriş</th>
+                                        <th>Kalan İzin</th>
                                         <th>Çıkış Tarihi</th>
                                         <th>Durum</th>
                                         <th>İşlemler</th>
@@ -1427,6 +1454,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if (filters.maas_max) {
                 $('#filter_maas_max').val(filters.maas_max);
             }
+            if (filters.izin_kalan_min) {
+                $('#filter_izin_kalan_min').val(filters.izin_kalan_min);
+            }
+            if (filters.izin_kalan_max) {
+                $('#filter_izin_kalan_max').val(filters.izin_kalan_max);
+            }
             
             // Select2 güncelle
             setTimeout(() => {
@@ -1470,7 +1503,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             const taseronBadge = (data.departman_personel == 0)
                                 ? ' <span class="badge bg-warning text-dark" title="Taşeron personel"><i class="bi bi-person-vcard"></i> Taşeron</span>'
                                 : '';
-                            return `<strong>${adSoyad}</strong>${taseronBadge}`;
+                            return `<a href="/admin/personel-kart?id=${data.kullanici_id}" title="Personel kartı"><strong>${adSoyad}</strong></a>${taseronBadge}`;
                         }
                     },
                     { data: 'kullanici_telefon', defaultContent: '-' },
@@ -1505,8 +1538,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             }
                         }
                     },
-                    { 
-                        data: 'kullanici_ise_cikis_tarihi', 
+                    {
+                        data: 'izin_kalan',
+                        className: 'text-end',
+                        render: (data, type) => {
+                            if (data === null || data === undefined || data === '') {
+                                return type === 'display' ? '<span class="text-muted">-</span>' : null;
+                            }
+                            const gun = parseFloat(data);
+                            if (type !== 'display') return gun;
+                            const renk = gun < 0 ? 'text-danger fw-bold' : '';
+                            return `<span class="${renk}">${gun.toLocaleString('tr-TR')} gün</span>`;
+                        }
+                    },
+                    {
+                        data: 'kullanici_ise_cikis_tarihi',
                         defaultContent: '<span class="text-muted">-</span>',
                         render: data => {
                             if (!data) return '<span class="text-muted">-</span>';
@@ -1680,7 +1726,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     durum: $('#filter_durum').val(),
                     search: $('#filter_search').val(),
                     maas_min: $('#filter_maas_min').val(),
-                    maas_max: $('#filter_maas_max').val()
+                    maas_max: $('#filter_maas_max').val(),
+                    izin_kalan_min: $('#filter_izin_kalan_min').val(),
+                    izin_kalan_max: $('#filter_izin_kalan_max').val()
                 };
                 
                 Object.keys(currentFilters).forEach(key => {
@@ -1703,6 +1751,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $('#filter_tc_kimlik_no').val('');
                 $('#filter_maas_min').val('');
                 $('#filter_maas_max').val('');
+                $('#filter_izin_kalan_min').val('');
+                $('#filter_izin_kalan_max').val('');
                 currentFilters = {};
                 
                 // localStorage'dan sil

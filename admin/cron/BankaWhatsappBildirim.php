@@ -286,6 +286,7 @@ try {
           AND NULLIF(LTRIM(RTRIM(h.banka_HesapHareketleriName)), '') IS NOT NULL
           AND LTRIM(RTRIM(h.banka_HesapHareketleriName)) != '-'
           AND h.banka_HesapHareketleriName NOT LIKE '%ÖRNEK%'
+          AND ISNULL(h.banka_HesapHareketleriDescription, '') NOT LIKE 'KMH%'
           AND h.banka_HesapHareketleriAddedDateTime >= DATEADD(MINUTE, -$windowMinutes, GETDATE())
           -- Gizleme kuralları (banka-hesap-hareketleri.php > Gizleme Kuralları)
           AND NOT EXISTS (
