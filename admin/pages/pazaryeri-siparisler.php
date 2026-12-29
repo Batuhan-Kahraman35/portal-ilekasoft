@@ -1167,6 +1167,10 @@ $duzenleyebilir = !empty($pagePermissions['can_edit']);
                                     title="Önce seçilenlere taslak yüklenir (GİB'e gitmez); ardından aynı pencereden başarılı olanlar kesin kesilir">
                                 <i class="bi bi-receipt me-1"></i> Fatura taslak yükle ve kes (<span id="seciliSayi">0</span>)
                             </button>
+                            <button class="btn btn-sm btn-outline-primary me-2" id="btnTopluTaslakKes" disabled
+                                    title="Seçilenlerden taslağı olan siparişler yeniden taslak yüklenmeden kesin kesilir">
+                                <i class="bi bi-send-check me-1"></i> Taslakları kesinleştir (<span id="seciliTaslakSayi">0</span>)
+                            </button>
                             <button class="btn btn-sm btn-outline-warning me-2" id="btnTopluBildir" disabled
                                     title="Seçilen siparişlerin kesinleşmiş faturalarının linki pazaryerine gönderilir">
                                 <i class="bi bi-send me-1"></i> Seçilenleri bildir (<span class="secili-sayi">0</span>)
@@ -1682,6 +1686,9 @@ $duzenleyebilir = !empty($pagePermissions['can_edit']);
         function seciliGuncelle() {
             $('#seciliSayi, .secili-sayi').text(seciliSiparisler.size);
             $('#btnTopluFatura, #btnTopluBildir').prop('disabled', seciliSiparisler.size === 0);
+            const taslakSayi = Array.from(seciliSiparisler.values()).filter(s => s.taslak).length;
+            $('#seciliTaslakSayi').text(taslakSayi);
+            $('#btnTopluTaslakKes').prop('disabled', taslakSayi === 0);
             const $sayfa = $('#tblSiparisler .chk-siparis');
             $('.chk-tumu').prop('checked', $sayfa.length > 0 && $sayfa.filter(':checked').length === $sayfa.length);
         }
@@ -2338,7 +2345,8 @@ $duzenleyebilir = !empty($pagePermissions['can_edit']);
                                            musteri: r.PazaryeriSiparisleri_MusteriAdi || '', pazaryeri: r.Pazaryerleri_Ad || '',
                                            tutar: Number(r.PazaryeriSiparisleri_ToplamTutar || 0),
                                            para: r.PazaryeriSiparisleri_ParaBirimi || 'TRY',
-                                           kurumsal: r.alici_tipi === 'kurumsal' || r.alici_tipi === 'sahis' });
+                                           kurumsal: r.alici_tipi === 'kurumsal' || r.alici_tipi === 'sahis',
+                                           taslak: r.Faturalar_KesimDurumu === 'TASLAK' });
             } else {
                 seciliSiparisler.delete(id);
             }
@@ -2415,6 +2423,33 @@ $duzenleyebilir = !empty($pagePermissions['can_edit']);
                 if (!c.isConfirmed) return;
                 topluKesinBekleyen = [];
                 topluCalistir(liste, 'kesin', { kurumsalDahil: topluKurumsalDahil, satirlariKoru: true });
+            });
+        });
+
+        // Taslağı önceden yüklenmiş siparişler (ör. kesin adımı yarım kalmış) taslak adımı atlanarak kesin kesilir
+        $('#btnTopluTaslakKes').on('click', function () {
+            const liste = Array.from(seciliSiparisler.entries()).filter(([, s]) => s.taslak);
+            if (!liste.length) return;
+            const kurumsalAdet = liste.filter(([, s]) => s.kurumsal).length;
+            const digerAdet = seciliSiparisler.size - liste.length;
+            Swal.fire({
+                icon: 'error',
+                title: 'Son onay: ' + liste.length + ' taslak fatura kesin kesilsin mi?',
+                html: 'Toplam tutar: <b>' + tutarOzeti(liste) + '</b><br>'
+                    + (digerAdet ? '<span class="small text-muted">Taslağı olmayan ' + digerAdet + ' seçili sipariş işleme alınmaz.</span><br>' : '')
+                    + (kurumsalAdet
+                        ? '<div class="form-check form-switch d-inline-flex align-items-center gap-2 my-2">'
+                          + '<input class="form-check-input" type="checkbox" role="switch" id="swTaslakKurumsalDahil" value="1">'
+                          + '<label class="form-check-label" for="swTaslakKurumsalDahil">Kurumsal siparişleri de dahil et (' + kurumsalAdet + ' adet)</label></div><br>'
+                        : '')
+                    + '<span class="small text-muted">Faturalar GİB\'e gider; geri alınamaz, yalnız iptal edilebilir. '
+                    + 'Eski taslak Örnek Holding\'de taslak olarak kalır. Çift fatura şüphesi olan siparişler atlanır; gönderim hatasında işlem durur.</span>',
+                showCancelButton: true, confirmButtonText: 'Kesin kes', cancelButtonText: 'Vazgeç',
+                confirmButtonColor: '#dc3545', focusCancel: true,
+                preConfirm: () => ({ dahil: $('#swTaslakKurumsalDahil').is(':checked') })
+            }).then(c => {
+                if (!c.isConfirmed) return;
+                topluCalistir(liste, 'kesin', { kurumsalDahil: !!(c.value && c.value.dahil) });
             });
         });
 
