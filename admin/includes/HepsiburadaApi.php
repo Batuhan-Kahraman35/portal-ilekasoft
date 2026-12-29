@@ -497,24 +497,39 @@ class HepsiburadaApi extends PazaryeriApi
      * Kaynak topluluk SDK'sı (mustafa-m-ugur/hepsiburada-api-php). Canlıda doğrulandı
      * (14.11.2026): başarı HTTP 204; pakette fatura varsa HTTP 409
      * "Invoice is already exist for this package" → önceden bildirilmiş sayılır.
+     * Çok paketli siparişte paket numaraları virgülle gelir; link her pakete ayrı bağlanır,
+     * hepsi başarılıysa bildirim başarılı sayılır.
      */
     public function faturaLinkGonder($paketId, array $fatura)
     {
-        if (!$paketId) {
+        $paketler = array_values(array_unique(array_filter(array_map('trim', explode(',', (string)$paketId)))));
+        if (!$paketler) {
             return ['basarili' => false, 'hata' => 'Paket numarası boş.'];
         }
 
-        $sonuc = $this->istek('PUT',
-            '/packages/merchantid/' . $this->merchantId() . '/packagenumber/' . rawurlencode((string)$paketId) . '/invoice',
-            ['invoiceLink' => $fatura['link'] ?? ''],
-            [], 'Fatura Linki Gönder', 'siparis');
+        $hatalar = [];
+        $onceden = true;
+        foreach ($paketler as $paket) {
+            $sonuc = $this->istek('PUT',
+                '/packages/merchantid/' . $this->merchantId() . '/packagenumber/' . rawurlencode($paket) . '/invoice',
+                ['invoiceLink' => $fatura['link'] ?? ''],
+                [], 'Fatura Linki Gönder', 'siparis');
 
-        // 409 "Invoice is already exist for this package": pakete daha önce fatura bildirilmiş
-        // (başka sistemden ya da panelden) — bildirim yerinde, başarı sayılır (Trendyol 409 ile aynı)
-        if (!$sonuc['basarili'] && (int)($sonuc['httpKod'] ?? 0) === 409) {
-            return ['basarili' => true, 'hata' => '', 'onceden' => true];
+            // 409 "Invoice is already exist for this package": pakete daha önce fatura bildirilmiş
+            // (başka sistemden ya da panelden) — bildirim yerinde, başarı sayılır (Trendyol 409 ile aynı)
+            if (!$sonuc['basarili'] && (int)($sonuc['httpKod'] ?? 0) === 409) {
+                continue;
+            }
+            $onceden = false;
+            if (!$sonuc['basarili']) {
+                $hatalar[] = (count($paketler) > 1 ? 'Paket ' . $paket . ': ' : '') . $sonuc['hata'];
+            }
         }
-        return ['basarili' => $sonuc['basarili'], 'hata' => $sonuc['hata']];
+
+        if ($hatalar) {
+            return ['basarili' => false, 'hata' => implode(' | ', $hatalar)];
+        }
+        return $onceden ? ['basarili' => true, 'hata' => '', 'onceden' => true] : ['basarili' => true, 'hata' => ''];
     }
 
     // =================================================================
