@@ -945,6 +945,28 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                   'efatura' => (int)($efatura['adet'] ?? 0)], $jsonBayrak);
                 exit;
 
+            // Filtre kapsamında pazaryerine bildirilmemiş kesinleşmiş faturalar (toplu bildirim adayları)
+            case 'bildirimAdaylari':
+                if (!$pagePermissions['can_edit']) {
+                    echo json_encode(['success' => false, 'message' => 'Bildirim için düzenleme yetkisi gerekir.'], $jsonBayrak);
+                    exit;
+                }
+                [$kosul, $params] = siparisKosulu(array_merge($_POST, ['fatura' => 'bildirilmedi']), $kisitFirmaId);
+                $adaylar = $db->fetchAll("
+                    SELECT TOP 50 s.PazaryeriSiparisleri_id AS id,
+                           ISNULL(s.PazaryeriSiparisleri_SiparisNo, s.PazaryeriSiparisleri_DisId) AS no,
+                           s.PazaryeriSiparisleri_MusteriAdi AS musteri, p.Pazaryerleri_Ad AS pazaryeri,
+                           fa.Faturalar_FaturaNo AS fatura_no, fa.Faturalar_OdenecekTutar AS tutar,
+                           ISNULL(fa.Faturalar_ParaBirimi, 'TRY') AS para
+                    FROM dbo.PazaryeriSiparisleri s
+                    INNER JOIN dbo.Faturalar fa ON fa.Faturalar_id = s.PazaryeriSiparisleri_Faturalar_id
+                    LEFT JOIN dbo.tanim_Pazaryerleri p ON p.Pazaryerleri_id = s.PazaryeriSiparisleri_Pazaryerleri_id
+                    $kosul
+                    ORDER BY s.PazaryeriSiparisleri_SiparisTarihi, s.PazaryeriSiparisleri_id
+                ", $params);
+                echo json_encode(['success' => true, 'data' => $adaylar], $jsonBayrak);
+                exit;
+
             // ---------------------------------------------------------
             // Giden fatura eşleştirme (FaturaEslestirme). Kapsam filtreden değil
             // kullanıcının tüm kanallarından alınır; daraltma belirsiz eşleşmeyi gizleyebilir.
@@ -1171,9 +1193,9 @@ $duzenleyebilir = !empty($pagePermissions['can_edit']);
                                     title="Seçilenlerden taslağı olan siparişler yeniden taslak yüklenmeden kesin kesilir">
                                 <i class="bi bi-send-check me-1"></i> Taslakları kesinleştir (<span id="seciliTaslakSayi">0</span>)
                             </button>
-                            <button class="btn btn-sm btn-outline-warning me-2" id="btnTopluBildir" disabled
-                                    title="Seçilen siparişlerin kesinleşmiş faturalarının linki pazaryerine gönderilir">
-                                <i class="bi bi-send me-1"></i> Seçilenleri bildir (<span class="secili-sayi">0</span>)
+                            <button class="btn btn-sm btn-outline-warning me-2" id="btnTopluBildir"
+                                    title="Filtre kapsamında pazaryerine bildirilmemiş kesinleşmiş faturaların linki gönderilir (en fazla 50)">
+                                <i class="bi bi-send me-1"></i> Bildirilmeyenleri bildir
                             </button>
                             <button class="btn btn-sm btn-outline-danger me-2" id="btnTopluIptal"
                                     title="Filtre kapsamında tamamen iade edilmiş siparişlerin aktif e-Arşiv faturaları iptal edilir (en fazla 50)">
@@ -1684,8 +1706,8 @@ $duzenleyebilir = !empty($pagePermissions['can_edit']);
         // Toplu taslak seçimi: id → {no, musteri}; sayfalar arası korunur, filtre değişince temizlenir
         const seciliSiparisler = new Map();
         function seciliGuncelle() {
-            $('#seciliSayi, .secili-sayi').text(seciliSiparisler.size);
-            $('#btnTopluFatura, #btnTopluBildir').prop('disabled', seciliSiparisler.size === 0);
+            $('#seciliSayi').text(seciliSiparisler.size);
+            $('#btnTopluFatura').prop('disabled', seciliSiparisler.size === 0);
             const taslakSayi = Array.from(seciliSiparisler.values()).filter(s => s.taslak).length;
             $('#seciliTaslakSayi').text(taslakSayi);
             $('#btnTopluTaslakKes').prop('disabled', taslakSayi === 0);
@@ -2454,15 +2476,27 @@ $duzenleyebilir = !empty($pagePermissions['can_edit']);
         });
 
         $('#btnTopluBildir').on('click', function () {
-            const liste = Array.from(seciliSiparisler.entries());
-            if (!liste.length) return;
-            Swal.fire({
-                icon: 'question',
-                title: liste.length + ' siparişin faturası pazaryerine bildirilsin mi?',
-                html: 'Kesinleşmiş faturası olan siparişlerin girişsiz fatura linki pazaryerine gönderilir.<br>'
-                    + '<span class="small text-muted">Faturası olmayan, bildirilmiş ya da bildirim desteklemeyen pazaryerindeki siparişler atlanır.</span>',
-                showCancelButton: true, confirmButtonText: 'Bildir', cancelButtonText: 'Vazgeç', confirmButtonColor: '#198754'
-            }).then(c => { if (c.isConfirmed) topluCalistir(liste, 'bildir'); });
+            const btn = $(this).prop('disabled', true);
+            $.post('', Object.assign(filtreVerisi(), { action: 'bildirimAdaylari' }), function (res) {
+                if (!res.success) { showToast(res.message || 'Liste alınamadı', 'error'); return; }
+                const liste = (res.data || []).map(a => [String(a.id), {
+                    no: a.no, musteri: a.musteri || '', pazaryeri: a.pazaryeri || '',
+                    tutar: Number(a.tutar || 0), para: a.para || 'TRY', fatura: a.fatura_no || ''
+                }]);
+                if (!liste.length) {
+                    Swal.fire({ icon: 'info', title: 'Bildirilecek fatura yok',
+                                html: 'Filtre kapsamında pazaryerine bildirilmemiş kesinleşmiş fatura bulunamadı.' });
+                    return;
+                }
+                Swal.fire({
+                    icon: 'question',
+                    title: liste.length + ' faturanın linki pazaryerine bildirilsin mi?',
+                    html: 'Toplam tutar: <b>' + tutarOzeti(liste) + '</b><br>'
+                        + '<span class="small text-muted">Seçili filtre ve tarih aralığında pazaryerine bildirilmemiş kesinleşmiş faturalar '
+                        + '(en fazla 50, en eski önce). Faturanın girişsiz linki pazaryerindeki siparişe kaydedilir.</span>',
+                    showCancelButton: true, confirmButtonText: 'Bildir', cancelButtonText: 'Vazgeç', confirmButtonColor: '#198754'
+                }).then(c => { if (c.isConfirmed) topluCalistir(liste, 'bildir'); });
+            }, 'json').fail(() => showToast('Sunucu hatası', 'error')).always(() => btn.prop('disabled', false));
         });
 
         // İade edilen siparişin e-Arşiv faturası iptali (Örnek Holding; geri alınamaz)
